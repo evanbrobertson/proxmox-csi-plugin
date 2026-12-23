@@ -328,7 +328,10 @@ func newKubeClient(namespace string) (*clientkubernetes.Clientset, string, error
 // rebindClient returns the client and the namespace for a command that binds claims to other
 // volumes, once it has checked the permissions this needs.
 func rebindClient(cmd *cobra.Command) (*clientkubernetes.Clientset, string, error) {
-	namespace, _ := cmd.Flags().GetString("namespace") //nolint: errcheck
+	namespace, err := cmd.Flags().GetString("namespace")
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to read namespace flag: %w", err)
+	}
 
 	kclient, namespace, err := newKubeClient(namespace)
 	if err != nil {

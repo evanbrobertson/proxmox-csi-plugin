@@ -394,7 +394,7 @@ func nodeAffinity(region, node string) *corev1.VolumeNodeAffinity {
 	}
 }
 
-// nolint: dupl,goconst
+// nolint: goconst
 func (c *migrateCmd) migrationValidate(cmd *cobra.Command, _ []string) error {
 	flags := cmd.Flags()
 

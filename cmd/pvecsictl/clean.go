@@ -195,7 +195,7 @@ func (c *cleanCmd) runClean(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-// nolint: dupl,goconst
+// nolint: goconst
 func (c *cleanCmd) cleanValidate(_ *cobra.Command, _ []string) error {
 	var err error
 
