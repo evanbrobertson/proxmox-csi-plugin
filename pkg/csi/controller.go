@@ -1262,6 +1262,10 @@ func vmChangeCode(err error) codes.Code {
 		return codes.Aborted
 	}
 
+	if errors.Is(err, errNotSCSI) {
+		return codes.FailedPrecondition
+	}
+
 	return codes.Internal
 }
 

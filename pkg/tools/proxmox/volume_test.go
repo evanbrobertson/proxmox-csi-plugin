@@ -58,7 +58,7 @@ func TestWaitForVolumeDetach(t *testing.T) {
 
 		pending := newPendingCluster(t)
 
-		assert.NoError(t, toolsproxmox.WaitForVolumeDetach(t.Context(), pending.Client(), 100, "pvc-456"))
+		assert.NoError(t, toolsproxmox.WaitForVolumeDetach(t.Context(), pending.Client(), 100, "local-lvm:vm-9999-pvc-456"))
 	})
 
 	t.Run("PendingDeletion", func(t *testing.T) {
@@ -70,7 +70,7 @@ func TestWaitForVolumeDetach(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 		defer cancel()
 
-		assert.ErrorIs(t, toolsproxmox.WaitForVolumeDetach(ctx, pending.Client(), 100, "pvc-123"), context.DeadlineExceeded)
+		assert.ErrorIs(t, toolsproxmox.WaitForVolumeDetach(ctx, pending.Client(), 100, "local-lvm:vm-9999-pvc-123"), context.DeadlineExceeded)
 	})
 
 	t.Run("PendingAddition", func(t *testing.T) {
@@ -82,7 +82,7 @@ func TestWaitForVolumeDetach(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 		defer cancel()
 
-		assert.ErrorIs(t, toolsproxmox.WaitForVolumeDetach(ctx, pending.Client(), 100, "pvc-456"), context.DeadlineExceeded)
+		assert.ErrorIs(t, toolsproxmox.WaitForVolumeDetach(ctx, pending.Client(), 100, "local-lvm:vm-9999-pvc-456"), context.DeadlineExceeded)
 	})
 }
 

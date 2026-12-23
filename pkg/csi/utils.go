@@ -70,6 +70,9 @@ var errVirtualMachineNotFound = errors.New("virtual machine not found")
 // looked it up.
 var errVolumeMoved = errors.New("volume is not attached to the virtual machine any more")
 
+// errNotSCSI indicates that the VM has the volume on a disk that the plugin did not attach.
+var errNotSCSI = errors.New("volume is already a disk of the virtual machine, but not a SCSI one")
+
 // attachedDisk is the slot of a VM that holds a volume, as of the configuration with digest.
 // Proxmox refuses a write that names another digest than the configuration has by then, so a
 // slot that changed hands in between is left alone. The locks of this process do not cover
@@ -369,11 +372,11 @@ func getVolumeSize(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volu
 	return st.Size, nil
 }
 
-// revertPendingVolume discards the pending entries of pvc's failed hotplugs,
-// so the pending view no longer holds pvc in a slot it isn't current in.
-// Only pvc's own pending entries are touched. It returns the configs as they are afterwards.
-func revertPendingVolume(ctx context.Context, cl *proxmoxrest.Client, node string, id int, cfgs *toolsproxmox.VMConfigs, pvc string) (*toolsproxmox.VMConfigs, error) {
-	luns := cfgs.PendingOnly(pvc)
+// revertPendingVolume discards the pending entries of the volume's failed hotplugs,
+// so the pending view no longer holds the volume in a slot it isn't current in.
+// Only its own pending entries are touched. It returns the configs as they are afterwards.
+func revertPendingVolume(ctx context.Context, cl *proxmoxrest.Client, node string, id int, cfgs *toolsproxmox.VMConfigs, volID string) (*toolsproxmox.VMConfigs, error) {
+	luns := cfgs.PendingOnly(volID)
 	if len(luns) == 0 {
 		return cfgs, nil
 	}
@@ -735,7 +738,7 @@ func attachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volu
 	// Clear this volume's own failed hotplugs first, so it never ends up on two
 	// slots. That also frees the slot of a failed hotplug for the retry below,
 	// instead of each retry using up a new lun until none is free.
-	cfgs, err = revertPendingVolume(ctx, cl, node, id, cfgs, vol.Disk())
+	cfgs, err = revertPendingVolume(ctx, cl, node, id, cfgs, vol.VolID())
 	if err != nil {
 		return nil, err
 	}
@@ -745,7 +748,7 @@ func attachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volu
 	// Only the current config counts. A volume that is current but pending
 	// deletion (a hot-unplug that failed) is still attached; the queued delete
 	// may detach it later, e.g. on the guest's next reboot.
-	lun, exist := toolsproxmox.VolumeLun(cfgs.Current, vol.Disk())
+	lun, exist := toolsproxmox.VolumeLun(cfgs.Current, vol.VolID())
 	if exist {
 		wwm = strings.TrimPrefix(cfgs.Current.SCSI[lun].WWN, "0x")
 		if wwm == "" {
@@ -761,6 +764,10 @@ func attachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volu
 			}
 		}
 	} else {
+		if cfgs.OnOtherBus(vol.VolID()) {
+			return nil, fmt.Errorf("%w: volume %s, vm %d", errNotSCSI, vol.VolumeID(), id)
+		}
+
 		for lun = 1; lun < 30; lun++ {
 			if !cfgs.LunFree(lun) {
 				continue
@@ -813,14 +820,14 @@ func detachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volu
 
 	// A hotplug of this volume that failed (pending only) is reverted, not
 	// unlinked: the slot's current entry may be a different volume.
-	cfgs, err = revertPendingVolume(ctx, cl, node, id, cfgs, vol.Disk())
+	cfgs, err = revertPendingVolume(ctx, cl, node, id, cfgs, vol.VolID())
 	if err != nil {
 		return err
 	}
 
 	// Unlinking the current disk also retries a hot-unplug that failed
 	// (current, pending deletion).
-	if lun, ok := toolsproxmox.VolumeLun(cfgs.Current, vol.Disk()); ok {
+	if lun, ok := toolsproxmox.VolumeLun(cfgs.Current, vol.VolID()); ok {
 		device := deviceNamePrefix + strconv.Itoa(lun)
 
 		if err := cl.Nodes(node).Qemu().Unlink(ctx, id, &qemu.UnlinkOptions{IDList: []string{device}}); err != nil {
@@ -844,7 +851,7 @@ func findAttachedDisk(ctx context.Context, cl *proxmoxrest.Client, id int, vol *
 		return attachedDisk{}, fmt.Errorf("failed to get vm config: %w", err)
 	}
 
-	lun, ok := toolsproxmox.VolumeLun(cfg, vol.Disk())
+	lun, ok := toolsproxmox.VolumeLun(cfg, vol.VolID())
 	if !ok {
 		return attachedDisk{}, fmt.Errorf("%w: volume %s, vm %d", errVolumeMoved, vol.VolumeID(), id)
 	}
@@ -917,7 +924,7 @@ func waitAttachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *
 			return fmt.Errorf("failed to get vm config: %v", err)
 		}
 
-		if _, ok := toolsproxmox.VolumeLun(cfg, vol.Disk()); ok {
+		if _, ok := toolsproxmox.VolumeLun(cfg, vol.VolID()); ok {
 			return nil
 		}
 
@@ -950,7 +957,7 @@ func waitDetachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *
 			return fmt.Errorf("failed to get vm config: %v", err)
 		}
 
-		if !cfgs.Detached(vol.Disk()) {
+		if !cfgs.Detached(vol.VolID()) {
 			return retry.ExpectedError(fmt.Errorf("volume %s still attached to VM %d", vol.VolumeID(), id))
 		}
 

@@ -226,7 +226,7 @@ func (c *migrateCmd) runMigration(cmd *cobra.Command, args []string) (retErr err
 
 		logger.Infof("waiting for disk %s to detach from kubernetes node %s (Proxmox VMID %d)", vol.Disk(), podNode, vmID)
 
-		if err = toolsproxmox.WaitForVolumeDetach(ctx, cluster, vmID, vol.Disk()); err != nil {
+		if err = toolsproxmox.WaitForVolumeDetach(ctx, cluster, vmID, vol.VolID()); err != nil {
 			return fmt.Errorf("failed to wait for volume detach: %v", err)
 		}
 	}

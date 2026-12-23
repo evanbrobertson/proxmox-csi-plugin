@@ -125,15 +125,15 @@ func driveHasVolume(value any, volID string) bool {
 	return false
 }
 
-// VolumeLun reports whether a SCSI disk of cfg is the volume pvc, returning
-// its lun.
-func VolumeLun(cfg *qemu.Config, pvc string) (int, bool) {
-	if pvc == "" {
+// VolumeLun reports whether a SCSI disk of cfg is the volume volID, returning
+// its lun. The whole ID has to match: vm-100-disk-1 is not vm-100-disk-10.
+func VolumeLun(cfg *qemu.Config, volID string) (int, bool) {
+	if volID == "" {
 		return 0, false
 	}
 
 	for lun, disk := range cfg.SCSI {
-		if strings.Contains(disk.File, pvc) {
+		if disk.File == volID {
 			return lun, true
 		}
 	}
@@ -141,41 +141,51 @@ func VolumeLun(cfg *qemu.Config, pvc string) (int, bool) {
 	return 0, false
 }
 
-// Detached reports whether pvc is gone from the guest, which it is only if
+// Detached reports whether the volume is gone from the guest, which it is only if
 // neither view has it: a disk still current but pending deletion is a
 // hot-unplug that failed, and a disk pending addition is a hotplug that failed.
-func (c *VMConfigs) Detached(pvc string) bool {
-	if _, ok := VolumeLun(c.Current, pvc); ok {
+func (c *VMConfigs) Detached(volID string) bool {
+	if _, ok := VolumeLun(c.Current, volID); ok {
 		return false
 	}
 
-	_, ok := VolumeLun(c.Pending, pvc)
+	_, ok := VolumeLun(c.Pending, volID)
 
 	return !ok
 }
 
-// PendingOnly returns the SCSI luns where only the pending view has pvc:
-// hotplugs of pvc that failed.
-func (c *VMConfigs) PendingOnly(pvc string) []int {
-	if pvc == "" {
+// PendingOnly returns the SCSI luns where only the pending view has the volume:
+// hotplugs of it that failed.
+func (c *VMConfigs) PendingOnly(volID string) []int {
+	if volID == "" {
 		return nil
 	}
 
 	var luns []int
 
 	for lun, disk := range c.Pending.SCSI {
-		if !strings.Contains(disk.File, pvc) {
-			continue
+		if disk.File == volID && c.Current.SCSI[lun].File != volID {
+			luns = append(luns, lun)
 		}
-
-		if current, ok := c.Current.SCSI[lun]; ok && strings.Contains(current.File, pvc) {
-			continue
-		}
-
-		luns = append(luns, lun)
 	}
 
 	return luns
+}
+
+// OnOtherBus reports whether a disk that is not SCSI has the volume. The plugin only
+// attaches SCSI disks, so somebody else set such a disk up.
+func (c *VMConfigs) OnOtherBus(volID string) bool {
+	for _, cfg := range []*qemu.Config{c.Current, c.Pending} {
+		for _, drives := range []map[int]qemu.Drive{cfg.VirtIO, cfg.SATA, cfg.IDE} {
+			for _, drive := range drives {
+				if drive.File == volID {
+					return true
+				}
+			}
+		}
+	}
+
+	return false
 }
 
 // LunFree reports whether the SCSI slot is empty in both views.

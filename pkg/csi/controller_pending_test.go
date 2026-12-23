@@ -427,3 +427,23 @@ func (ts *configuredTestSuite) TestControllerUnpublishVolumeNodeRemoved() {
 		})
 	}
 }
+
+// The name of one static disk can be the start of the name of another one.
+func (ts *configuredTestSuite) TestControllerUnpublishVolumeKeepsDiskWithLongerName() {
+	ts.attachCurrent("scsi2", "local-lvm:vm-100-disk-10")
+
+	_, err := ts.s.ControllerUnpublishVolume(ts.T().Context(), &proto.ControllerUnpublishVolumeRequest{
+		NodeId:   pendingTestNodeID,
+		VolumeId: "cluster-1/pve-1/local-lvm/vm-100-disk-1",
+	})
+	ts.Require().NoError(err)
+	ts.Require().Contains(ts.currentConfig().SCSI, 2)
+}
+
+func (ts *configuredTestSuite) TestControllerPublishVolumeOnOtherBusOfTheVM() {
+	ts.attachCurrent("sata3", "local-lvm:vm-9999-pvc-unpublished")
+
+	_, err := ts.s.ControllerPublishVolume(ts.T().Context(), pendingTestPublishRequest())
+	ts.Require().Equal(codes.FailedPrecondition, status.Code(err), "%v", err)
+	ts.Require().Empty(unpublishedLuns(ts.currentConfig()))
+}

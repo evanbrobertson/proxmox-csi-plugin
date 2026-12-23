@@ -62,9 +62,27 @@ func TestVolumeLun(t *testing.T) {
 					5: {File: "local-lvm:vm-100-pvc-123", Size: "8G"},
 				},
 			},
-			pvc:           "pvc-123",
+			pvc:           "local-lvm:vm-100-pvc-123",
 			expectedLun:   5,
 			expectedExist: true,
+		},
+		{
+			msg: "Longer name",
+			vmConfig: &qemu.Config{
+				SCSI: map[int]qemu.Drive{
+					1: {File: "local-lvm:vm-100-disk-10", Size: "8G"},
+				},
+			},
+			pvc: "local-lvm:vm-100-disk-1",
+		},
+		{
+			msg: "Same name on another storage",
+			vmConfig: &qemu.Config{
+				SCSI: map[int]qemu.Drive{
+					1: {File: "local-zfs:vm-100-disk-1", Size: "8G"},
+				},
+			},
+			pvc: "local-lvm:vm-100-disk-1",
 		},
 	}
 
@@ -148,8 +166,8 @@ func TestVMConfigs(t *testing.T) {
 				Pending: &qemu.Config{SCSI: testCase.pending},
 			}
 
-			assert.Equal(t, testCase.expectedDetached, cfgs.Detached("pvc-123"), "detached")
-			assert.Equal(t, testCase.expectedPendingOnly, cfgs.PendingOnly("pvc-123"), "pending only")
+			assert.Equal(t, testCase.expectedDetached, cfgs.Detached(pvc.File), "detached")
+			assert.Equal(t, testCase.expectedPendingOnly, cfgs.PendingOnly(pvc.File), "pending only")
 
 			for _, lun := range testCase.expectedFreeLun {
 				assert.True(t, cfgs.LunFree(lun), "lun %d must be free", lun)

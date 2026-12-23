@@ -255,6 +255,30 @@ func TestLocksBoundedAndIdempotent(t *testing.T) {
 	assert.Equal(t, 0, remaining, "released locks must not stay in the map")
 }
 
+// An old ID of a shared volume has a zone and a new one has none. Both are one disk.
+func TestLockVolumeIgnoresTheZone(t *testing.T) {
+	t.Parallel()
+
+	locks := NewLocks()
+
+	old, err := volume.NewVolumeFromVolumeID("cluster-1/pve-1/san/vm-9999-pvc-1")
+	require.NoError(t, err)
+
+	unlock, err := locks.LockVolume(t.Context(), old)
+	require.NoError(t, err)
+
+	defer unlock()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+
+	current, err := volume.NewVolumeFromVolumeID("cluster-1//san/vm-9999-pvc-1")
+	require.NoError(t, err)
+
+	_, err = locks.LockVolume(ctx, current)
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+}
+
 func TestLocksCancelReclaimsEntry(t *testing.T) {
 	t.Parallel()
 

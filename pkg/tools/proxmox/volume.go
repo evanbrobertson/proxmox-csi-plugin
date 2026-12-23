@@ -32,7 +32,7 @@ import (
 // WaitForVolumeDetach waits for the volume to be detached from the VM.
 // vmID is the Proxmox VM ID of the Kubernetes node that was using the volume.
 // If vmID is 0, the check is skipped (volume was not in use).
-func WaitForVolumeDetach(ctx context.Context, client *proxmoxrest.Client, vmID int, pvc string) error {
+func WaitForVolumeDetach(ctx context.Context, client *proxmoxrest.Client, vmID int, volID string) error {
 	if vmID == 0 {
 		return nil
 	}
@@ -59,7 +59,7 @@ func WaitForVolumeDetach(ctx context.Context, client *proxmoxrest.Client, vmID i
 			return fmt.Errorf("failed to get vm config for VMID %d: %v", vmID, err)
 		}
 
-		if cfgs.Detached(pvc) {
+		if cfgs.Detached(volID) {
 			return nil
 		}
 

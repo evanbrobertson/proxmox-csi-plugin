@@ -83,9 +83,10 @@ func (l *Locks) LockVM(ctx context.Context, region string, vmID int) (unlock fun
 }
 
 // LockVolume keeps two calls from attaching one volume to two VMs, for which each would hold
-// a different VM lock. A call that needs both takes this one first.
+// a different VM lock. A call that needs both takes this one first. The key has no zone,
+// because the ID of a shared volume can have one or not.
 func (l *Locks) LockVolume(ctx context.Context, vol *volume.Volume) (unlock func(), err error) {
-	return l.lock(ctx, "volume/"+vol.VolumeID())
+	return l.lock(ctx, "volume/"+vol.Region()+"/"+vol.VolID())
 }
 
 func (l *Locks) lock(ctx context.Context, key string) (unlock func(), err error) {
