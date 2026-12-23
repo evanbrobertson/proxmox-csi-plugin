@@ -104,11 +104,13 @@ type Faults struct {
 // Sim runs the controller in a synctest bubble. All concurrency goes through
 // Step, so a run is a function of the seed alone.
 type Sim struct {
-	T      testing.TB
-	W      *World
-	Svc    *csi.ControllerService
-	Rand   *rand.Rand
-	Faults Faults
+	T   testing.TB
+	W   *World
+	Svc *csi.ControllerService
+	// Resizer serves expand and modify. It is Svc, unless SplitPods is called.
+	Resizer *csi.ControllerService
+	Rand    *rand.Rand
+	Faults  Faults
 	// Check runs after every request that was served.
 	Check func()
 
@@ -117,6 +119,14 @@ type Sim struct {
 	wake  chan struct{}
 	ops   []*Op
 	trace []string
+
+	otherPod *csi.ControllerService
+}
+
+// SplitPods moves expand and modify to a second controller process, which shares no locks with
+// the first one. That is what happens with two replicas: each sidecar elects its own leader.
+func (s *Sim) SplitPods() {
+	s.Resizer = s.otherPod
 }
 
 // NewService builds a controller whose Proxmox client calls rt. It must be called
@@ -183,7 +193,8 @@ func Run(t *testing.T, seed uint64, w *World, body func(s *Sim)) *Sim {
 	t.Helper()
 
 	s := &Sim{T: t, W: w, Rand: rand.New(rand.NewPCG(seed, 0))}
-	s.Svc = NewService(t, w, s)
+	s.Svc, s.otherPod = NewService(t, w, s), NewService(t, w, s)
+	s.Resizer = s.Svc
 
 	synctest.Test(t, func(t *testing.T) {
 		s.T = t
@@ -295,6 +306,15 @@ func (s *Sim) StopBefore(op *Op, method, suffix string) {
 	s.T.Fatalf("sim: op%d %s ended (err=%v) before %s ...%s", op.ID, op.Name, op.Err, method, suffix)
 }
 
+// ServeOthers serves op's requests until only those with the suffix are left.
+func (s *Sim) ServeOthers(op *Op, suffix string) {
+	other := func(c *call) bool { return c.op == op && !strings.HasSuffix(c.path, suffix) }
+
+	for synctest.Wait(); slices.ContainsFunc(s.pending(), other); synctest.Wait() {
+		s.step(other)
+	}
+}
+
 // Step serves one parked request, chosen by the seed, or lets time pass.
 func (s *Sim) Step() {
 	s.step(func(*call) bool { return true })
@@ -308,7 +328,8 @@ func (s *Sim) Trace() string {
 	return strings.Join(s.trace[max(0, len(s.trace)-60):], "\n")
 }
 
-// Hash identifies the whole run: every request, reply, fault and time.
+// Hash identifies a run by its trace: the order, time, path and status of every request and
+// every fault. It does not cover parameters and bodies.
 func (s *Sim) Hash() uint64 {
 	h := fnv.New64a()
 	_, _ = io.WriteString(h, strings.Join(s.trace, "\n")) //nolint:errcheck
@@ -355,6 +376,11 @@ func (s *Sim) pending() []*call {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	// Arrival order depends on the Go scheduler; this order does not.
+	slices.SortFunc(s.queue, func(a, b *call) int {
+		return cmp.Or(cmp.Compare(a.op.ID, b.op.ID), cmp.Compare(a.path, b.path), cmp.Compare(a.seq, b.seq))
+	})
+
 	// A caller that gave up: its request reached Proxmox or it did not.
 	s.queue = slices.DeleteFunc(s.queue, func(c *call) bool {
 		if c.gone && c.method != methodWait && s.Rand.IntN(2) == 0 {
@@ -363,11 +389,6 @@ func (s *Sim) pending() []*call {
 		}
 
 		return c.gone
-	})
-
-	// Arrival order depends on the Go scheduler; this order does not.
-	slices.SortFunc(s.queue, func(a, b *call) int {
-		return cmp.Or(cmp.Compare(a.op.ID, b.op.ID), cmp.Compare(a.path, b.path), cmp.Compare(a.seq, b.seq))
 	})
 
 	return slices.Clone(s.queue)

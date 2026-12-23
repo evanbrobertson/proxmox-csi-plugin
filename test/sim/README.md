@@ -20,8 +20,9 @@ SIM_CONTROLLER=/path/to/binary go test ./test/sim/ -run TestBinary   # another b
 | --- | --- |
 | `world.go`, `api.go` | The model: nodes, VMs with current and pending config, storages, volumes, tasks, replication jobs |
 | `harness.go`, `client.go` | The scheduler and the CSI calls |
-| `swarm_test.go` | Random workloads with random timing, errors, lost replies and hotplug failures. Invariants are checked after every API request |
-| `known_test.go` | One directed test per bug that exists today |
+| `swarm_test.go` | Random workloads with random timing, errors, lost replies, hotplug failures, abandoned calls, held VM locks, a storage that is unknown or inactive, attaches to a second VM, and a second controller process. Invariants are checked after every API request |
+| `known_test.go` | Directed tests for overlapping calls, and one `TestKnown…` test per bug that exists today |
+| `safety_test.go` | Directed tests for cluster states where the plugin must not attach twice or report work that is not done |
 | `realclock_test.go` | The VM lock, and the node plugin with a fake mounter and a fake `cryptsetup` |
 | `blackbox_test.go` | The real binary over real sockets, with a check for memory and goroutine growth |
 | `bench_test.go` | Costs and benchmarks |
@@ -46,7 +47,7 @@ The `TestLab…` tests check that a bug and its fix are real, not a property of 
 
 ```bash
 export LAB_PVE_URL=https://127.0.0.1:8006 LAB_PVE_TOKEN=…     # the token's secret
-go test -v ./test/sim/ -run 'TestLab(Publish|Expand|Modify)'   # about 90 seconds
+go test -v ./test/sim/ -run 'TestLab(Publish|Expand|Modify|Overtaken)'   # about 2 minutes
 go test -v ./test/sim/ -run TestLabCost                        # time per CSI call
 LAB_STATS=./stats.sh go test -v ./test/sim/ -run TestLabStorageUnknown   # about 6 minutes
 ```
@@ -61,4 +62,7 @@ LAB_STATS=./stats.sh go test -v ./test/sim/ -run TestLabStorageUnknown   # about
 - `realclock_test.go` does not touch real devices. Its `cryptsetup` is a script that follows the exit codes of the real one.
 - `NewService` puts the transport into an unexported field of the client library with `reflect` and `unsafe`, because the library has no option for it. An upgrade of the library can break this; it fails at once and says so.
 - When a request has `background_delay` or `delay`, the model holds the reply until the task ends, as Proxmox does. The worker's exit wakes Proxmox at once: on Proxmox VE 9.3 an attach takes 0.6 seconds in total.
+- An abandoned request reaches the model at once or never. The change that it starts can still wait for the VM lock.
+- The model has no permissions. Proxmox leaves a VM without `VM.Audit` out of its list, and the check before an attach cannot see it.
+- Every drive option applies at once. Proxmox keeps a change of `discard` on a running VM pending.
 - The model detaches a disk at once. A real detach takes about 1.3 seconds, because Proxmox checks once per second whether the guest has let go.

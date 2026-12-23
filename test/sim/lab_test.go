@@ -51,6 +51,7 @@ type lab struct {
 	hold       func(r *http.Request) bool
 	held       chan struct{}
 	release    chan struct{}
+	proxy      string
 }
 
 const labToken = "kubernetes-csi@pve!csi"
@@ -90,9 +91,19 @@ func newLab(t *testing.T) *lab {
 	}))
 	t.Cleanup(srv.Close)
 
+	l.proxy = srv.URL
 	l.ControllerClient, _ = startControllerAt(t, srv.URL, labToken, l.token)
 
 	return l
+}
+
+// otherPod is a second controller process for the same Proxmox VE. It shares no locks with l.
+func (l *lab) otherPod() *lab {
+	l.t.Helper()
+
+	cl, _ := startControllerAt(l.t, l.proxy, labToken, l.token)
+
+	return &lab{ControllerClient: cl, t: l.t, url: l.url, token: l.token, proxy: l.proxy}
 }
 
 // holdNext holds the next request that matches.
@@ -175,7 +186,7 @@ func (l *lab) size(id string) int64 {
 func (l *lab) volume(name string) string {
 	l.t.Helper()
 
-	r, err := l.CreateVolume(l.t.Context(), createReq(name, "san", "", gib))
+	r, err := l.CreateVolume(l.ctx(), createReq(name, "san", "", gib))
 	if err != nil {
 		l.t.Fatalf("create: %v", err)
 	}
@@ -183,8 +194,16 @@ func (l *lab) volume(name string) string {
 	return r.GetVolume().GetVolumeId()
 }
 
+// ctx ends a call that gets no answer, as the sidecars do.
+func (l *lab) ctx() context.Context {
+	ctx, cancel := context.WithTimeout(l.t.Context(), SidecarTimeout)
+	l.t.Cleanup(cancel)
+
+	return ctx
+}
+
 func (l *lab) publish(id string, worker int) (*proto.ControllerPublishVolumeResponse, error) {
-	return l.ControllerPublishVolume(l.t.Context(), &proto.ControllerPublishVolumeRequest{
+	return l.ControllerPublishVolume(l.ctx(), &proto.ControllerPublishVolumeRequest{
 		VolumeId: id, NodeId: labNode(worker), VolumeCapability: capability(),
 	})
 }
@@ -196,13 +215,13 @@ func (l *lab) attach(id string, worker int) error {
 }
 
 func (l *lab) unpublish(id string, worker int) error {
-	_, err := l.ControllerUnpublishVolume(l.t.Context(), &proto.ControllerUnpublishVolumeRequest{VolumeId: id, NodeId: labNode(worker)})
+	_, err := l.ControllerUnpublishVolume(l.ctx(), &proto.ControllerUnpublishVolumeRequest{VolumeId: id, NodeId: labNode(worker)})
 
 	return err
 }
 
 func (l *lab) remove(id string) error {
-	_, err := l.DeleteVolume(l.t.Context(), &proto.DeleteVolumeRequest{VolumeId: id})
+	_, err := l.DeleteVolume(l.ctx(), &proto.DeleteVolumeRequest{VolumeId: id})
 
 	return err
 }
@@ -304,15 +323,17 @@ func TestLabPublishToSecondNode(t *testing.T) {
 
 func TestLabExpandHoldsSlot(t *testing.T) {
 	l := newLab(t)
-	a, b := l.volume(labName("exp-a")), l.volume(labName("exp-b"))
+	a := l.volume(labName("exp-a"))
 	l.cleanupVolume(a, 1)
+
+	b := l.volume(labName("exp-b"))
 	l.cleanupVolume(b, 1)
 
 	_, err := l.publish(a, 1)
 	l.must(err)
 
 	callErr := l.overtakeLab(http.MethodPut, "/resize", func() error {
-		_, err := l.ControllerExpandVolume(t.Context(), &proto.ControllerExpandVolumeRequest{VolumeId: a, CapacityRange: &proto.CapacityRange{RequiredBytes: 3 * gib}})
+		_, err := l.ControllerExpandVolume(l.ctx(), &proto.ControllerExpandVolumeRequest{VolumeId: a, CapacityRange: &proto.CapacityRange{RequiredBytes: 3 * gib}})
 
 		return err
 	}, func() error { return l.unpublish(a, 1) }, func() error { return l.attach(b, 1) })
@@ -346,7 +367,7 @@ func TestLabModifyHoldsSlot(t *testing.T) {
 			l.must(err)
 
 			callErr := l.overtakeLab(http.MethodPost, "/config", func() error {
-				_, err := l.ControllerModifyVolume(t.Context(), &proto.ControllerModifyVolumeRequest{VolumeId: a, MutableParameters: map[string]string{"diskIOPS": "100"}})
+				_, err := l.ControllerModifyVolume(l.ctx(), &proto.ControllerModifyVolumeRequest{VolumeId: a, MutableParameters: map[string]string{"diskIOPS": "100"}})
 
 				return err
 			}, func() error { return l.unpublish(a, 1) }, func() error { return l.attach(next, tc.worker) })
@@ -362,6 +383,61 @@ func TestLabModifyHoldsSlot(t *testing.T) {
 			if next != a {
 				l.must(l.remove(next))
 			}
+		})
+	}
+}
+
+// The attacher and the resizer can lead in different pods. Proxmox has to refuse the late write.
+func TestLabOvertakenByAnotherPod(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, suffix string
+		call                 func(l *lab, id string) error
+	}{
+		{"expand", http.MethodPut, "/resize", func(l *lab, id string) error {
+			_, err := l.ControllerExpandVolume(l.ctx(), &proto.ControllerExpandVolumeRequest{VolumeId: id, CapacityRange: &proto.CapacityRange{RequiredBytes: 3 * gib}})
+
+			return err
+		}},
+		{"modify", http.MethodPost, "/config", func(l *lab, id string) error {
+			_, err := l.ControllerModifyVolume(l.ctx(), &proto.ControllerModifyVolumeRequest{VolumeId: id, MutableParameters: map[string]string{"diskIOPS": "100"}})
+
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newLab(t)
+			other := l.otherPod()
+			a := l.volume(labName("pod-" + tc.name + "-a"))
+			l.cleanupVolume(a, 1)
+
+			b := l.volume(labName("pod-" + tc.name + "-b"))
+			l.cleanupVolume(b, 1)
+			l.must(other.attach(a, 1))
+
+			held, release := l.holdNext(tc.method, tc.suffix)
+			defer release()
+
+			late := make(chan error, 1)
+			go func() { late <- tc.call(l, a) }()
+
+			select {
+			case <-held:
+			case err := <-late:
+				t.Fatalf("the call ended before %s %s: %v", tc.method, tc.suffix, err)
+			}
+
+			l.must(other.unpublish(a, 1))
+			l.must(other.attach(b, 1))
+			release()
+
+			err := <-late
+			if on, size := l.slots(101, a), l.size(b); status.Code(err) != codes.Aborted || len(on) != 0 || size >= 2*gib {
+				t.Errorf("%v, want Aborted; the detached volume is on %v, the attached one has %d bytes", err, on, size)
+			}
+
+			l.must(other.unpublish(b, 1))
+			l.must(l.remove(a))
+			l.must(l.remove(b))
 		})
 	}
 }
@@ -411,14 +487,16 @@ func TestLabStorageUnknown(t *testing.T) {
 		t.Fatal("storage never left available after stopping pvestatd")
 	}
 
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
+	// Each worker of pveproxy keeps the statistics for two seconds, so another one can still say
+	// "available".
+	time.Sleep(3 * time.Second)
 
-	_, err = l.ControllerUnpublishVolume(ctx, &proto.ControllerUnpublishVolumeRequest{VolumeId: a, NodeId: labNode(1)})
-	t.Logf("detach from VM 101: %v; it is still on %v", err, l.slots(101, a))
+	if err := l.remove(a); status.Code(err) != codes.Unavailable || l.size(a) == 0 {
+		t.Errorf("delete with the storage unknown: %v, want Unavailable; the volume has %d bytes", err, l.size(a))
+	}
 
-	if status.Code(err) != codes.Unavailable {
-		t.Errorf("detach with storage unknown: %v, want Unavailable", err)
+	if err := l.unpublish(a, 1); err != nil || len(l.slots(101, a)) != 0 {
+		t.Errorf("detach with the storage unknown: %v; the volume is on %v", err, l.slots(101, a))
 	}
 
 	run("start")
@@ -429,39 +507,9 @@ func TestLabStorageUnknown(t *testing.T) {
 		}
 	}
 
-	if err == nil {
-		_, err := l.publish(a, 2)
-		one, two := l.slots(101, a), l.slots(102, a)
-
-		if len(one)+len(two) != 1 {
-			t.Errorf("attach to VM 102: %v; the volume is on %v of VM 101 and %v of VM 102", err, one, two)
-		}
-
-		if d := os.Getenv("LAB_PAUSE"); d != "" {
-			t.Log("paused for a look at the guests")
-
-			pause, _ := time.ParseDuration(d) //nolint:errcheck
-			time.Sleep(pause)
-		}
-
-		l.must(l.unpublish(a, 2))
-	}
-
-	// Each pveproxy worker caches the statistics for two seconds, so the next reply can still
-	// say "unknown". The sidecar repeats the call then.
-	for end := time.Now().Add(10 * time.Second); ; time.Sleep(500 * time.Millisecond) {
-		err := l.unpublish(a, 1)
-		if status.Code(err) == codes.Unavailable && time.Now().Before(end) {
-			t.Logf("repeat the detach: %v", err)
-
-			continue
-		}
-
-		l.must(err)
-
-		break
-	}
-
+	time.Sleep(3 * time.Second)
+	l.must(l.attach(a, 2))
+	l.must(l.unpublish(a, 2))
 	l.must(l.remove(a))
 }
 
@@ -487,7 +535,7 @@ func TestLabCost(t *testing.T) {
 		})
 		timed("2 publish", func() error { return l.attach(a, 1) })
 		timed("3 expand", func() error {
-			_, err := l.ControllerExpandVolume(t.Context(), &proto.ControllerExpandVolumeRequest{VolumeId: a, CapacityRange: &proto.CapacityRange{RequiredBytes: 2 * gib}})
+			_, err := l.ControllerExpandVolume(l.ctx(), &proto.ControllerExpandVolumeRequest{VolumeId: a, CapacityRange: &proto.CapacityRange{RequiredBytes: 2 * gib}})
 
 			return err
 		})

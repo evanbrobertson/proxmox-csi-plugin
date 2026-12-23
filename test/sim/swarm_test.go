@@ -33,8 +33,15 @@ type swarmConfig struct {
 	faults  Faults
 	// hotplug is the chance per call that the guest's next disk change fails and stays pending.
 	hotplug float64
-	// statsLoss is the chance per call that the shared storage turns unknown on every node, or back.
+	// statsLoss is the chance per call that the shared storage turns unknown on every node, or
+	// back, and the same for one VM.
 	statsLoss float64
+	// abandon is the chance per step that the caller of a random call is gone.
+	abandon float64
+	// lock is the chance per call that another worker holds the lock of a VM for a while.
+	lock float64
+	// splitPods runs expand and modify in a second controller process.
+	splitPods bool
 }
 
 type volume struct {
@@ -124,6 +131,8 @@ func (w *swarm) start(v *volume) {
 		w.detach(v)
 	case v.uncertain:
 		w.attach(v, v.node)
+	case v.slot != "" && v.storage == "san" && w.Rand.IntN(3) == 0:
+		w.rival(v)
 	case v.slot != "":
 		w.change(v)
 	case w.draining || w.Rand.IntN(5) == 0:
@@ -177,6 +186,18 @@ func (w *swarm) attach(v *volume, node string) {
 			if !strings.Contains(w.W.Drive(workerVM(node), v.slot), "wwn="+wwn) {
 				w.failf("attach %s returned WWN %s for drive %q", v.name, wwn, w.W.Drive(workerVM(node), v.slot))
 			}
+		}
+	})
+}
+
+// rival attaches an attached volume to another VM, as Kubernetes does when a pod moves and the
+// detach is late.
+func (w *swarm) rival(v *volume) {
+	node := fmt.Sprintf("worker-%d", 1+(workerVM(v.node)-100+w.Rand.IntN(2))%3)
+
+	w.begin(v, w.Go(fmt.Sprintf("rival attach %s to %s", v.name, node), w.publishFn(v.id, node, v.vc, nil)), func(err error) {
+		if err == nil {
+			w.failf("attach %s to %s succeeded while it is on %s", v.name, node, v.node)
 		}
 	})
 }
@@ -261,6 +282,9 @@ func (w *swarm) reap() {
 			v.failures = 0
 		} else if v.failures++; w.draining && v.failures > 5 {
 			w.failf("%s keeps failing without faults: %v", op.Name, op.Err)
+		} else if w.draining {
+			// The sidecars wait before a retry too. A change that waits for a lock ends meanwhile.
+			time.Sleep(3 * time.Second)
 		}
 	}
 }
@@ -288,11 +312,46 @@ func (w *swarm) disturb() {
 
 	if w.Rand.Float64() < w.cfg.statsLoss {
 		st := w.W.Storages["san"]
-		if len(st.NoStats) > 0 {
+
+		switch {
+		case len(st.NoStats)+len(st.Inactive) > 0:
 			clear(st.NoStats)
-		} else {
+			clear(st.Inactive)
+		case w.Rand.IntN(2) == 0:
 			storageUnknown(w.W)
+		default:
+			storageInactive(w.W)
 		}
+	}
+
+	if w.Rand.Float64() < w.cfg.lock {
+		w.W.HoldLock(101+w.Rand.IntN(3), time.Duration(w.Rand.Int64N(int64(8*time.Second))))
+	}
+
+	if vm := w.W.VMs[101+w.Rand.IntN(3)]; w.Rand.Float64() < w.cfg.statsLoss {
+		vm.NoStats = !vm.NoStats
+	}
+}
+
+// abandonOne ends the context of a random call, as a sidecar that restarts does. What the call
+// asked Proxmox for goes on.
+func (w *swarm) abandonOne() {
+	var ops []*Op
+
+	for _, v := range w.vols {
+		if v.op != nil {
+			ops = append(ops, v.op)
+		}
+	}
+
+	for _, o := range w.side {
+		ops = append(ops, o.op)
+	}
+
+	if len(ops) > 0 {
+		op := ops[w.Rand.IntN(len(ops))]
+		w.logf("op%d abandoned", op.ID)
+		op.cancel()
 	}
 }
 
@@ -318,9 +377,10 @@ func (w *swarm) run() {
 			// From here every call must succeed: nothing is broken any more.
 			w.draining, w.Faults = true, Faults{MaxLatency: w.cfg.faults.MaxLatency}
 			clear(w.W.Storages["san"].NoStats)
+			clear(w.W.Storages["san"].Inactive)
 
 			for _, vm := range w.W.VMs {
-				vm.FailHotplug, vm.FailUnplug = 0, 0
+				vm.FailHotplug, vm.FailUnplug, vm.NoStats = 0, 0, false
 			}
 
 			for _, v := range w.vols {
@@ -350,6 +410,10 @@ func (w *swarm) run() {
 			}
 
 			w.start(idle[w.Rand.IntN(len(idle))])
+		}
+
+		if !w.draining && w.Rand.Float64() < w.cfg.abandon {
+			w.abandonOne()
 		}
 
 		if w.inflight() > 0 {
@@ -387,6 +451,11 @@ func runSwarm(t *testing.T, seed uint64, cfg swarmConfig) (violation string, has
 	s := Run(t, seed, world, func(s *Sim) {
 		w := &swarm{Sim: s, cfg: cfg}
 		s.Check = w.check
+
+		if cfg.splitPods {
+			s.SplitPods()
+		}
+
 		w.run()
 		violation = w.violation
 	})
@@ -408,8 +477,10 @@ var swarmProfiles = map[string]swarmConfig{
 	"errors":  {actions: 60, workers: 4, faults: Faults{Error: 0.05, Lost: 0.05, MaxLatency: 200 * time.Millisecond}},
 	"hotplug": {actions: 60, workers: 4, hotplug: 0.3, faults: Faults{MaxLatency: 100 * time.Millisecond}},
 	"overlap": {actions: 150, workers: 8, faults: Faults{MaxLatency: 200 * time.Millisecond}},
+	"pods":    {actions: 150, workers: 8, splitPods: true, faults: Faults{MaxLatency: 200 * time.Millisecond}},
+	"abandon": {actions: 80, workers: 6, abandon: 0.02, lock: 0.3, faults: Faults{MaxLatency: 200 * time.Millisecond}},
 	"storage": {actions: 60, workers: 4, statsLoss: 0.1},
-	"hostile": {actions: 80, workers: 8, hotplug: 0.2, statsLoss: 0.1, faults: Faults{Error: 0.1, Lost: 0.1, MaxLatency: time.Second}},
+	"hostile": {actions: 80, workers: 8, splitPods: true, abandon: 0.01, lock: 0.1, hotplug: 0.2, statsLoss: 0.1, faults: Faults{Error: 0.1, Lost: 0.1, MaxLatency: time.Second}},
 }
 
 // TestSwarm runs random workloads that stay clear of the known bugs. SIM_SEED replays one

@@ -103,7 +103,7 @@ func (s *Sim) unpublishFn(id, node string) func(context.Context) error {
 
 func (s *Sim) expandFn(id string, size int64) func(context.Context) error {
 	return func(ctx context.Context) error {
-		_, err := s.Svc.ControllerExpandVolume(ctx, &proto.ControllerExpandVolumeRequest{
+		_, err := s.Resizer.ControllerExpandVolume(ctx, &proto.ControllerExpandVolumeRequest{
 			VolumeId: id, CapacityRange: &proto.CapacityRange{RequiredBytes: size},
 		})
 
@@ -113,7 +113,7 @@ func (s *Sim) expandFn(id string, size int64) func(context.Context) error {
 
 func (s *Sim) modifyFn(id string, params map[string]string) func(context.Context) error {
 	return func(ctx context.Context) error {
-		_, err := s.Svc.ControllerModifyVolume(ctx, &proto.ControllerModifyVolumeRequest{VolumeId: id, MutableParameters: params})
+		_, err := s.Resizer.ControllerModifyVolume(ctx, &proto.ControllerModifyVolumeRequest{VolumeId: id, MutableParameters: params})
 
 		return err
 	}

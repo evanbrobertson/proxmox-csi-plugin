@@ -19,8 +19,11 @@ limitations under the License.
 package sim
 
 import (
+	"errors"
 	"fmt"
+	"hash/fnv"
 	"maps"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -42,19 +45,24 @@ const (
 type World struct {
 	mu sync.Mutex
 
-	Now      func() time.Time
-	Nodes    []string
-	Offline  map[string]bool // nodes that left the cluster
-	VMs      map[int]*VM
-	Storages map[string]*Storage
-	Tasks    map[string]*Task
-	Jobs     map[string]*Job
+	Now     func() time.Time
+	Nodes   []string        // members of the cluster; a VM on another node is a leftover config
+	Offline map[string]bool // nodes that left the cluster
+	// NodeNoStats holds the nodes that are listed as "unknown": they have sent no statistics,
+	// and still answer.
+	NodeNoStats map[string]bool
+	VMs         map[int]*VM
+	Storages    map[string]*Storage
+	Tasks       map[string]*Task
+	Jobs        map[string]*Job
 
 	// Durations of background tasks. Zero completes a task before the next request.
 	ConfigTime, CopyTime, DeleteTime, ResizeTime time.Duration
 	// Warnings makes every successful task end in "WARNINGS: 1", which Proxmox
 	// counts as success (PVE::UPID::status_is_error).
 	Warnings bool
+	// FailTask counts, for each kind of task, the next ones that fail without any effect.
+	FailTask map[string]int
 
 	// Kube holds Kubernetes objects that the controller can read, besides the nodes.
 	Kube []runtime.Object
@@ -73,6 +81,12 @@ type VM struct {
 	PendingSet map[string]string
 	PendingDel map[string]bool
 
+	// lockedUntil is when the last holder of the config lock gives it back.
+	lockedUntil time.Time
+
+	// NoStats is set while pvestatd has not reported the guest.
+	NoStats bool
+
 	// FailHotplug and FailUnplug count upcoming disk changes that fail and stay pending.
 	FailHotplug, FailUnplug int
 }
@@ -88,6 +102,12 @@ type Storage struct {
 	// NoStats lists nodes whose pvestatd has not reported the storage: it is then
 	// listed as "unknown" rather than "available" (PVE::API2Tools::extract_storage_stats).
 	NoStats map[string]bool
+	// Inactive lists nodes that cannot reach the storage, such as an LVM volume group on a SAN.
+	// They still answer, with "active": 0 and an empty list, and the storage stays "available"
+	// until its old statistics expire.
+	Inactive map[string]bool
+	// Broken lists nodes where the list of volumes fails.
+	Broken map[string]bool
 }
 
 // Vol is one allocated volume.
@@ -102,6 +122,7 @@ type Vol struct {
 // Task is a background worker. apply runs once, when the task ends.
 type Task struct {
 	UPID, Node string
+	Kind, ID   string
 	End        time.Time
 	Exit       string
 	done       bool
@@ -123,6 +144,9 @@ func NewWorld(nodes ...string) *World {
 		Storages: map[string]*Storage{},
 		Tasks:    map[string]*Task{},
 		Jobs:     map[string]*Job{},
+		FailTask: map[string]int{},
+
+		NodeNoStats: map[string]bool{},
 	}
 }
 
@@ -144,6 +168,7 @@ func (w *World) AddStorage(id, typ string, shared bool, nodes ...string) *Storag
 	st := &Storage{
 		ID: id, Type: typ, Shared: shared, Nodes: nodes, Avail: 1 << 50,
 		Vols: map[string]map[string]*Vol{}, NoStats: map[string]bool{},
+		Inactive: map[string]bool{}, Broken: map[string]bool{},
 	}
 	w.Storages[id] = st
 
@@ -233,6 +258,16 @@ func (w *World) Drive(vmid int, slot string) string {
 	return w.VMs[vmid].Current[slot]
 }
 
+// HoldLock makes another worker hold the config lock of a VM for d.
+func (w *World) HoldLock(vmid int, d time.Duration) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if until := w.Now().Add(d); until.After(w.VMs[vmid].lockedUntil) {
+		w.VMs[vmid].lockedUntil = until
+	}
+}
+
 // settle ends every task whose time has come, in order of end time.
 func (w *World) settle() {
 	now := w.Now()
@@ -261,6 +296,13 @@ func (w *World) settle() {
 			t.Exit = "WARNINGS: 1"
 		}
 
+		if w.FailTask[t.Kind] > 0 {
+			w.FailTask[t.Kind]--
+			t.Exit = "command failed: exit code 5"
+
+			continue
+		}
+
 		if err := t.apply(); err != nil {
 			t.Exit = err.Error()
 		}
@@ -269,12 +311,35 @@ func (w *World) settle() {
 
 // fork starts a background task on node, as RPCEnvironment::fork_worker does.
 func (w *World) fork(node, kind string, d time.Duration, apply func() error) string {
+	return w.forkFor(node, kind, "", d, apply)
+}
+
+func (w *World) forkFor(node, kind, id string, d time.Duration, apply func() error) string {
 	w.taskSeq++
-	upid := fmt.Sprintf("UPID:%s:%08X:00000000:00000000:%s::sim@pam:", node, w.taskSeq, kind)
-	w.Tasks[upid] = &Task{UPID: upid, Node: node, End: w.Now().Add(d), apply: apply}
+	upid := fmt.Sprintf("UPID:%s:%08X:00000000:00000000:%s:%s:sim@pam:", node, w.taskSeq, kind, id)
+	w.Tasks[upid] = &Task{UPID: upid, Node: node, Kind: kind, ID: id, End: w.Now().Add(d), apply: apply}
 	w.settle()
 
 	return upid
+}
+
+// lockTimeout is how long a worker waits for the config lock of a VM.
+const lockTimeout = 10 * time.Second
+
+// forkVM starts a task that changes a VM. The worker takes the config lock first
+// (PVE::QemuConfig->lock_config). While it waits, the change shows only as a running task.
+func (w *World) forkVM(vm *VM, kind string, d time.Duration, apply func() error) string {
+	id, wait := strconv.Itoa(vm.ID), max(0, vm.lockedUntil.Sub(w.Now()))
+
+	if wait > lockTimeout {
+		return w.forkFor(vm.Node, kind, id, lockTimeout, func() error {
+			return fmt.Errorf("can't lock file '/var/lock/qemu-server/lock-%s.conf' - got timeout", id)
+		})
+	}
+
+	vm.lockedUntil = w.Now().Add(wait + d)
+
+	return w.forkFor(vm.Node, kind, id, wait+d, apply)
 }
 
 func isDisk(key string) bool {
@@ -304,6 +369,48 @@ func (vm *VM) pendingView() map[string]string {
 	}
 
 	return out
+}
+
+// pendingItems is GET .../pending: PVE::GuestHelpers::config_with_pending_array.
+func (vm *VM) pendingItems() []map[string]any {
+	items := []map[string]any{{keyKey: "digest", "value": vm.digest()}}
+
+	for _, k := range sortedKeys(vm.Current) {
+		item := map[string]any{keyKey: k, "value": vm.Current[k]}
+		if v, ok := vm.PendingSet[k]; ok {
+			item["pending"] = v
+		}
+
+		if vm.PendingDel[k] {
+			item["delete"] = 1
+		}
+
+		items = append(items, item)
+	}
+
+	for _, k := range sortedKeys(vm.PendingSet) {
+		if _, ok := vm.Current[k]; !ok {
+			items = append(items, map[string]any{keyKey: k, "pending": vm.PendingSet[k]})
+		}
+	}
+
+	return items
+}
+
+// digest is the checksum of the config file, which has the pending changes too.
+func (vm *VM) digest() string {
+	h := fnv.New64a()
+	_, _ = fmt.Fprint(h, vm.Current, vm.PendingSet, vm.PendingDel) //nolint:errcheck // a hash does not fail
+
+	return strconv.FormatUint(h.Sum64(), 16)
+}
+
+func (vm *VM) checkDigest(q url.Values) error {
+	if d := q.Get("digest"); d != "" && d != vm.digest() {
+		return errors.New("checksum mismatch (file change by other user?)")
+	}
+
+	return nil
 }
 
 // setDisk applies one drive value: QemuServer::vmconfig_update_disk. A slot that

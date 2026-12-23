@@ -33,12 +33,16 @@ const contentImages = "images"
 // Names of fields, kinds and path segments in the Proxmox API.
 const (
 	keyContent = "content"
+	keyKey     = "key"
 	keyName    = "name"
 	keyNode    = "node"
 	keyStatus  = "status"
 	keyStorage = "storage"
 	keyType    = "type"
 )
+
+// statusUnknown is the status of anything that Proxmox has no statistics of.
+const statusUnknown = "unknown"
 
 type apiError struct {
 	code int
@@ -106,7 +110,7 @@ func (w *World) route(method string, p []string, q url.Values) (any, *apiError) 
 		case "qemu":
 			return w.routeQemu(method, p[1], p[3:], q)
 		case "tasks":
-			return w.routeTasks(p[1], p[3:])
+			return w.routeTasks(p[1], p[3:], q)
 		case "replication":
 			return w.listJobs(q.Get("guest")), nil
 		}
@@ -178,6 +182,8 @@ func (w *World) resources(kind string) []map[string]any {
 			state := "online"
 			if w.Offline[n] {
 				state = "offline"
+			} else if w.NodeNoStats[n] {
+				state = statusUnknown
 			}
 
 			out = append(out, map[string]any{"id": "node/" + n, keyType: keyNode, keyNode: n, keyStatus: state})
@@ -187,10 +193,15 @@ func (w *World) resources(kind string) []map[string]any {
 	if kind == "" || kind == "vm" {
 		for _, id := range sortedKeys(w.VMs) {
 			vm := w.VMs[id]
-			out = append(out, map[string]any{
-				"id": fmt.Sprintf("qemu/%d", id), keyType: "qemu", "vmid": id,
-				keyName: vm.Name, keyNode: vm.Node, keyStatus: vm.Status,
-			})
+
+			// PVE::API2Tools::extract_vm_stats takes the name and the status from the
+			// statistics of pvestatd, not from the config.
+			e := map[string]any{"id": fmt.Sprintf("qemu/%d", id), keyType: "qemu", "vmid": id, keyNode: vm.Node, keyStatus: statusUnknown}
+			if !vm.NoStats {
+				e[keyName], e[keyStatus] = vm.Name, vm.Status
+			}
+
+			out = append(out, e)
 		}
 	}
 
@@ -204,7 +215,7 @@ func (w *World) resources(kind string) []map[string]any {
 
 				status := "available"
 				if st.NoStats[n] {
-					status = "unknown"
+					status = statusUnknown
 				}
 
 				shared := 0
@@ -237,11 +248,23 @@ func (w *World) routeStorage(method, node string, p []string, q url.Values) (any
 		return nil, fail(http.StatusInternalServerError, "storage '%s' is not available on node '%s'", p[0], node)
 	}
 
+	if p[1] == keyStatus && st.Inactive[node] {
+		return map[string]any{keyType: st.Type, "active": 0, "enabled": 1, "avail": 0, "total": 0, "used": 0}, nil
+	}
+
 	if p[1] == keyStatus {
 		return map[string]any{keyType: st.Type, "active": 1, "enabled": 1, "avail": st.Avail, "total": st.Avail, "used": 0}, nil
 	}
 
 	vols := st.vols(node)
+
+	if len(p) == 2 && method == http.MethodGet && st.Broken[node] {
+		return nil, fail(http.StatusInternalServerError, "command '/sbin/lvs' failed: got timeout")
+	}
+
+	if len(p) == 2 && method == http.MethodGet && st.Inactive[node] {
+		return []any{}, nil
+	}
 
 	if len(p) == 2 && method == http.MethodGet {
 		out := make([]map[string]any, 0, len(vols))
@@ -321,9 +344,9 @@ func (w *World) routeVolume(method, node string, st *Storage, name string, q url
 	return nil, fail(http.StatusNotImplemented, "not implemented")
 }
 
-func (w *World) routeTasks(node string, p []string) (any, *apiError) {
+func (w *World) routeTasks(node string, p []string, q url.Values) (any, *apiError) {
 	if len(p) == 0 {
-		return []any{}, nil
+		return w.runningTasks(node, q), nil
 	}
 
 	t := w.Tasks[p[0]]
@@ -337,6 +360,22 @@ func (w *World) routeTasks(node string, p []string) (any, *apiError) {
 	}
 
 	return out, nil
+}
+
+// runningTasks lists the active tasks of a node. Ended tasks are left out, whatever is asked for.
+func (w *World) runningTasks(node string, q url.Values) []map[string]any {
+	out := []map[string]any{}
+
+	for _, upid := range sortedKeys(w.Tasks) {
+		t := w.Tasks[upid]
+		kind, id := q.Get("typefilter"), q.Get("vmid")
+
+		if !t.done && t.Node == node && (kind == "" || kind == t.Kind) && (id == "" || id == t.ID) {
+			out = append(out, map[string]any{"upid": upid, keyNode: node, keyType: t.Kind, "id": t.ID, keyStatus: "RUNNING"})
+		}
+	}
+
+	return out
 }
 
 func (w *World) listJobs(guest string) []map[string]any {
@@ -388,6 +427,19 @@ func (w *World) routeQemu(method, node string, p []string, q url.Values) (any, *
 		return map[string]any{"vmid": id, keyName: vm.Name, keyStatus: vm.Status}, nil
 	case "config":
 		return w.config(method, vm, q)
+	case "migrate":
+		target := q.Get("target")
+		if !slices.Contains(w.Nodes, target) {
+			return nil, fail(http.StatusBadRequest, "target: no such cluster node '%s'", target)
+		}
+
+		return w.forkVM(vm, "qmigrate", w.ConfigTime, func() error {
+			vm.Node = target
+
+			return nil
+		}), nil
+	case "pending":
+		return vm.pendingItems(), nil
 	case "unlink":
 		for slot := range strings.SplitSeq(q.Get("idlist"), ",") {
 			if err := w.unlink(vm, slot); err != nil {
@@ -404,7 +456,13 @@ func (w *World) routeQemu(method, node string, p []string, q url.Values) (any, *
 
 		slot := q.Get("disk")
 
-		return w.fork(node, "resize", w.ResizeTime, func() error { return w.resize(vm, slot, size) }), nil
+		return w.forkVM(vm, "resize", w.ResizeTime, func() error {
+			if err := vm.checkDigest(q); err != nil {
+				return err
+			}
+
+			return w.resize(vm, slot, size)
+		}), nil
 	}
 
 	return nil, fail(http.StatusNotImplemented, "not implemented")
@@ -422,15 +480,23 @@ func (w *World) config(method string, vm *VM, q url.Values) (any, *apiError) {
 			out[k] = v
 		}
 
+		out["digest"] = vm.digest()
+
 		return out, nil
 	}
 
-	for slot := range strings.SplitSeq(q.Get("revert"), ",") {
-		delete(vm.PendingSet, slot)
-		delete(vm.PendingDel, slot)
-	}
-
+	// The worker reads the config again under the config lock and checks the digest there
+	// (PVE::API2::Qemu update_vm_api).
 	apply := func() error {
+		if err := vm.checkDigest(q); err != nil {
+			return err
+		}
+
+		for slot := range strings.SplitSeq(q.Get("revert"), ",") {
+			delete(vm.PendingSet, slot)
+			delete(vm.PendingDel, slot)
+		}
+
 		for _, k := range sortedKeys(q) {
 			if isDisk(k) {
 				if err := w.setDisk(vm, k, q.Get(k)); err != nil {
@@ -450,7 +516,7 @@ func (w *World) config(method string, vm *VM, q url.Values) (any, *apiError) {
 		return nil, nil
 	}
 
-	return w.fork(vm.Node, "qmconfig", w.ConfigTime, apply), nil
+	return w.forkVM(vm, "qmconfig", w.ConfigTime, apply), nil
 }
 
 func httpError(err error) *apiError {

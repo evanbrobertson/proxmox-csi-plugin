@@ -18,6 +18,7 @@ package sim
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -110,16 +111,40 @@ func startControllerAt(t *testing.T, url, tokenID, secret string) (cl proto.Cont
 	cmd := exec.CommandContext(cmdCtx, bin, "-csi-address=unix://"+sock, "-cloud-config="+filepath.Join(dir, "cloud.yaml"),
 		"-kubeconfig="+filepath.Join(dir, "kube.yaml"), "-metrics-address="+addr)
 
+	var output bytes.Buffer
+
+	cmd.Stdout, cmd.Stderr = &output, &output
+
 	if err := cmd.Start(); err != nil {
 		stopCmd()
 		t.Fatal(err)
 	}
 
-	t.Cleanup(func() {
-		stopCmd()
+	ended := make(chan struct{})
+
+	go func() {
+		defer close(ended)
 
 		_ = cmd.Wait() //nolint:errcheck
+	}()
+
+	t.Cleanup(func() {
+		stopCmd()
+		<-ended
 	})
+
+	// Calls wait for the socket, so a controller that cannot start would look like a slow one.
+	for {
+		if _, err := os.Stat(sock); err == nil {
+			break
+		}
+
+		select {
+		case <-ended:
+			t.Fatalf("the controller ended at start:\n%s", output.String())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 
 	conn, err := grpc.NewClient("unix://"+sock, grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(grpc.WaitForReady(true)))

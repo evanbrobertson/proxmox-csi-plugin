@@ -151,38 +151,61 @@ func storageUnknown(w *World) {
 	}
 }
 
-func TestUnpublishWithoutStorageStats(t *testing.T) {
-	w := sanCluster()
-
-	Run(t, 1, w, func(s *Sim) {
-		_, err := s.Publish(sanA, "worker-1", nil)
-		must(t, err)
-		storageUnknown(w)
-
-		err = s.Unpublish(sanA, "worker-1")
-		if status.Code(err) != codes.Unavailable {
-			t.Errorf("unpublish with the storage status unknown: %v, want Unavailable", err)
-		}
-
-		clear(w.Storages["san"].NoStats)
-
-		if err := s.Unpublish(sanA, "worker-1"); err != nil || len(w.DiskSlots(101, "san:vm-9999-pvc-a")) != 0 {
-			t.Errorf("the retry has to detach the volume: %v", err)
-		}
-	})
+func storageInactive(w *World) {
+	for _, n := range w.Nodes {
+		w.Storages["san"].Inactive[n] = true
+	}
 }
 
-func TestDeleteWithoutStorageStats(t *testing.T) {
-	w := sanCluster()
+// Whether a VM has a volume does not depend on the storage.
+func TestUnpublishWithoutStorage(t *testing.T) {
+	for name, lose := range map[string]func(w *World){
+		"unknown":  storageUnknown,
+		"inactive": storageInactive,
+		"removed":  func(w *World) { delete(w.Storages, "san") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := sanCluster()
 
-	Run(t, 1, w, func(s *Sim) {
-		storageUnknown(w)
+			Run(t, 1, w, func(s *Sim) {
+				_, err := s.Publish(sanA, "worker-1", nil)
+				must(t, err)
+				lose(w)
 
-		err := s.Do("delete", s.deleteFn(sanA))
-		if status.Code(err) != codes.Unavailable {
-			t.Errorf("delete with the storage status unknown: %v, want Unavailable", err)
-		}
-	})
+				if err := s.Unpublish(sanA, "worker-1"); err != nil || len(w.DiskSlots(101, "san:vm-9999-pvc-a")) != 0 {
+					t.Errorf("unpublish: %v; the volume is on %v", err, w.DiskSlots(101, "san:vm-9999-pvc-a"))
+				}
+			})
+		})
+	}
+}
+
+func TestDeleteWithoutStorage(t *testing.T) {
+	for name, tc := range map[string]struct {
+		lose func(w *World)
+		want codes.Code
+	}{
+		"unknown":  {storageUnknown, codes.Unavailable},
+		"inactive": {storageInactive, codes.Unavailable},
+		"broken": {func(w *World) {
+			for _, n := range w.Nodes {
+				w.Storages["san"].Broken[n] = true
+			}
+		}, codes.Internal},
+		"removed": {func(w *World) { delete(w.Storages, "san") }, codes.FailedPrecondition},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := sanCluster()
+
+			Run(t, 1, w, func(s *Sim) {
+				tc.lose(w)
+
+				if err := s.Do("delete", s.deleteFn(sanA)); status.Code(err) != tc.want {
+					t.Errorf("delete: %v, want %s", err, tc.want)
+				}
+			})
+		})
+	}
 }
 
 // A replicated volume has no zone in its ID and is only on some nodes. When the storage is
@@ -202,20 +225,17 @@ func TestStorageUnknownOnOneNode(t *testing.T) {
 
 		zfs.NoStats["pve-1"] = true
 
-		if err := s.Unpublish(id, "worker-1"); status.Code(err) != codes.Unavailable {
-			t.Errorf("unpublish: %v, want Unavailable; the volume is on %v", err, w.DiskSlots(101, "zfs:"+disk))
-		}
+		must(t, s.Unpublish(id, "worker-1"))
 
 		if err := s.Do("delete", s.deleteFn(id)); status.Code(err) != codes.Unavailable {
 			t.Errorf("delete: %v, want Unavailable", err)
 		}
 
 		clear(zfs.NoStats)
-		must(t, s.Unpublish(id, "worker-1"))
 		must(t, s.Do("delete", s.deleteFn(id)))
 
-		if w.Vol("zfs", "pve-1", disk) != nil || len(w.DiskSlots(101, "zfs:"+disk)) != 0 {
-			t.Error("the retries have to detach and delete the volume")
+		if w.Vol("zfs", "pve-1", disk) != nil {
+			t.Error("the retry has to delete the volume")
 		}
 	})
 }
@@ -288,7 +308,8 @@ func TestPublishNeedsEveryConfig(t *testing.T) {
 
 	Run(t, 1, w, func(s *Sim) {
 		op := s.Go("publish", s.publishFn(sanA, "worker-1", nil, nil))
-		s.StopBefore(op, "GET", "/qemu/102/config")
+		s.StopBefore(op, "GET", "/qemu/102/pending")
+		s.ServeOthers(op, "/qemu/102/pending")
 		delete(w.VMs, 102)
 		s.Finish(op)
 
@@ -432,7 +453,8 @@ func TestExpandAfterMove(t *testing.T) {
 		must(t, err)
 
 		expand := s.Go("expand a", s.expandFn(sanA, 5*gib))
-		s.StopBefore(expand, "GET", "/qemu/103/config") // the lookup has read VM 101 already
+		s.StopBefore(expand, "GET", "/qemu/103/pending")
+		s.ServeOthers(expand, "/qemu/103/pending") // the lookup has read VM 101 now
 
 		must(t, s.Unpublish(sanA, "worker-1"))
 		_, err = s.Publish(sanB, "worker-1", nil)
@@ -455,7 +477,8 @@ func TestModifyAfterMove(t *testing.T) {
 		must(t, err)
 
 		modify := s.Go("modify a", s.modifyFn(sanA, map[string]string{"diskIOPS": "100"}))
-		s.StopBefore(modify, "GET", "/qemu/103/config") // the lookup has read VM 101 already
+		s.StopBefore(modify, "GET", "/qemu/103/pending")
+		s.ServeOthers(modify, "/qemu/103/pending") // the lookup has read VM 101 now
 
 		must(t, s.Unpublish(sanA, "worker-1"))
 		_, err = s.Publish(sanB, "worker-1", nil)
@@ -508,8 +531,8 @@ func TestModifyDoubleAttach(t *testing.T) {
 	})
 }
 
-// Disks are matched by substring, and the storage is ignored.
-func TestKnownPublishMatchesNamePrefix(t *testing.T) {
+// The name of one volume can be the start of the name of another one.
+func TestPublishMatchesWholeName(t *testing.T) {
 	w := cluster()
 	w.Storages["san"].AddVol("", "vm-9999-data", gib)
 	w.Storages["san"].AddVol("", "vm-9999-data-2", gib)
@@ -519,42 +542,26 @@ func TestKnownPublishMatchesNamePrefix(t *testing.T) {
 		must(t, err)
 
 		pc, err := s.Publish(region+"//san/vm-9999-data", "worker-1", nil)
-		knownBug(t, s, err == nil && w.Slot(101, "scsi"+pc["lun"]) == "san:vm-9999-data-2", "publishing data returned the device of data-2")
-	})
-}
+		must(t, err)
 
-// The lookup ranges over a map, so with two matching disks the answer changes from call to call.
-func TestKnownLookupIsRandom(t *testing.T) {
-	w := cluster()
-	w.Storages["san"].AddVol("", "vm-9999-data", gib)
-	w.Storages["san"].AddVol("", "vm-9999-data-2", gib)
-	w.VMs[101].Current["scsi1"] = "san:vm-9999-data,wwn=0x5000000000000001"
-	w.VMs[101].Current["scsi2"] = "san:vm-9999-data-2,wwn=0x5000000000000002"
-
-	Run(t, 1, w, func(s *Sim) {
-		luns := map[string]int{}
-
-		for range 100 {
-			pc, err := s.Publish(region+"//san/vm-9999-data", "worker-1", nil)
-			must(t, err)
-
-			luns[pc["lun"]]++
+		if got := w.Slot(101, "scsi"+pc["lun"]); got != "san:vm-9999-data" {
+			t.Errorf("publishing data returned the slot of %s", got)
 		}
-
-		knownBug(t, s, len(luns) == 2, fmt.Sprintf("100 identical calls for one attached volume returned these slots: %v", luns))
 	})
 }
 
-func TestKnownUnpublishMatchesOtherStorage(t *testing.T) {
+func TestUnpublishMatchesStorage(t *testing.T) {
 	w := sanCluster()
 	w.AddStorage("san2", "lvm", true).AddVol("", "vm-9999-pvc-a", gib)
 
 	Run(t, 1, w, func(s *Sim) {
 		_, err := s.Publish(sanA, "worker-1", nil)
 		must(t, err)
+		must(t, s.Unpublish(region+"//san2/vm-9999-pvc-a", "worker-1"))
 
-		err = s.Unpublish(region+"//san2/vm-9999-pvc-a", "worker-1")
-		knownBug(t, s, err == nil && len(w.DiskSlots(101, "san:vm-9999-pvc-a")) == 0, "unpublishing san2's volume detached san's volume of the same name")
+		if len(w.DiskSlots(101, "san:vm-9999-pvc-a")) != 1 {
+			t.Error("unpublishing the volume of san2 detached the one of san")
+		}
 	})
 }
 
@@ -597,7 +604,7 @@ func TestKnownResizeFlagLost(t *testing.T) {
 	})
 }
 
-func TestKnownReplicatedCloneResize(t *testing.T) {
+func TestReplicatedCloneResize(t *testing.T) {
 	w := cluster()
 	w.AddStorage("zfs", "zfspool", false).AddVol("pve-1", "vm-9999-pvc-src", gib)
 
@@ -613,7 +620,9 @@ func TestKnownReplicatedCloneResize(t *testing.T) {
 		must(t, err)
 
 		_, err = s.Publish(vol.GetVolumeId(), "worker-1", vol.GetVolumeContext())
-		knownBug(t, s, err != nil && strings.Contains(s.Trace(), "/nodes//qemu/"), "publishing a larger replicated clone calls /nodes//qemu and never succeeds")
+		if err != nil || w.Vol("zfs", "pve-1", "vm-9999-pvc-rep") == nil && w.Vol("zfs", "pve-1", "vm-10000-pvc-rep") == nil {
+			t.Errorf("publish a replicated clone that is larger than its source: %v", err)
+		}
 	})
 }
 
@@ -737,25 +746,29 @@ func TestKnownCreateIgnoresLimitAndSize(t *testing.T) {
 	})
 }
 
-// NodeGetInfo accepts a limit of 30 volumes; the controller only uses scsi1 to scsi29.
+// The node plugin accepts a limit of VolumesPerNodeHardLimit; the controller has the slots
+// scsi1 to scsi29.
 func TestKnownSlotLimit(t *testing.T) {
 	w := cluster()
 
-	for i := range 30 {
-		w.Storages["san"].AddVol("", "vm-9999-pvc-"+string(rune('A'+i)), gib)
+	id := func(i int) string { return fmt.Sprintf("vm-9999-pvc-%03d", i) }
+	for i := range csi.VolumesPerNodeHardLimit {
+		w.Storages["san"].AddVol("", id(i), gib)
 	}
 
 	Run(t, 1, w, func(s *Sim) {
-		var err error
-		for i := range 30 {
-			if err != nil {
-				t.Fatalf("volume %d: %v", i, err)
-			}
+		attached := 0
+		for ; attached < csi.VolumesPerNodeHardLimit; attached++ {
+			if _, err := s.Publish(region+"//san/"+id(attached), "worker-1", nil); err != nil {
+				if !strings.Contains(err.Error(), "no free lun") {
+					t.Fatalf("volume %d: %v", attached, err)
+				}
 
-			_, err = s.Publish(region+"//san/vm-9999-pvc-"+string(rune('A'+i)), "worker-1", nil)
+				break
+			}
 		}
 
-		knownBug(t, s, err != nil && strings.Contains(err.Error(), "no free lun"), "the 30th volume of an advertised 30 has no slot")
+		knownBug(t, s, attached < csi.VolumesPerNodeHardLimit, fmt.Sprintf("only %d of an accepted %d volumes have a slot", attached, csi.VolumesPerNodeHardLimit))
 	})
 }
 
