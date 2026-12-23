@@ -259,7 +259,7 @@ func getVMByAttachedVolume(ctx context.Context, cl *proxmoxrest.Client, vol *vol
 }
 
 // otherVMsWithVolume returns the VMs besides vmID that have vol on a current or pending
-// SCSI slot, running or not. Both views are checked because a failed hotplug on another VM
+// disk slot, running or not. Both views are checked because a failed hotplug on another VM
 // stays in its pending config and attaches on that VM's next reboot. Configs are read in
 // parallel and the scan stops early on error. An error means the answer is not known. VMs
 // on a node reported "offline" cannot be queried and are skipped (assuming Proxmox HA
@@ -332,7 +332,7 @@ func otherVMsWithVolume(ctx context.Context, cl *proxmoxrest.Client, vol *volume
 					return
 				}
 
-				found[i] = hasSCSIFile(cfgs.Current, volID) || hasSCSIFile(cfgs.Pending, volID)
+				found[i] = hasDisk(cfgs.Current, volID) || hasDisk(cfgs.Pending, volID)
 			}
 		})
 	}
@@ -358,14 +358,18 @@ func otherVMsWithVolume(ctx context.Context, cl *proxmoxrest.Client, vol *volume
 	return vms, nil
 }
 
-func hasSCSIFile(cfg *qemu.Config, volID string) bool {
+// hasDisk reports whether cfg has volID on any bus. The plugin itself only uses SCSI, but a
+// static volume can be the disk of a VM that somebody else set up.
+func hasDisk(cfg *qemu.Config, volID string) bool {
 	if cfg == nil {
 		return false
 	}
 
-	for _, drive := range cfg.SCSI {
-		if drive.File == volID {
-			return true
+	for _, drives := range []map[int]qemu.Drive{cfg.SCSI, cfg.VirtIO, cfg.SATA, cfg.IDE} {
+		for _, drive := range drives {
+			if drive.File == volID {
+				return true
+			}
 		}
 	}
 
