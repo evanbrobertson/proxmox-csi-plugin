@@ -17,6 +17,7 @@ limitations under the License.
 package csi
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/url"
@@ -31,6 +32,7 @@ import (
 
 	proto "github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/siderolabs/go-retry/retry"
+	"google.golang.org/grpc/status"
 
 	"github.com/sergelogvinov/proxmox-csi-plugin/pkg/utils/provider"
 
@@ -53,7 +55,8 @@ const (
 	AnnotationProxmoxInstanceID = Group + "/instance-id"
 )
 
-// VMLocks is a structure that protects to multiple VMs changes.
+// VMLocks serializes the changes to one VM. Every call that reads a VM's disks and then
+// writes to a slot has to hold it across both, or the slot can change hands in between.
 type VMLocks struct {
 	locks sync.Map
 }
@@ -63,16 +66,16 @@ func NewVMLocks() *VMLocks {
 	return &VMLocks{}
 }
 
-// Lock method locks a VM by its name.
-func (v *VMLocks) Lock(name string) {
-	actual, _ := v.locks.LoadOrStore(name, &sync.Mutex{})
-	actual.(*sync.Mutex).Lock()
-}
+// Lock locks a VM. It gives up when ctx ends.
+func (v *VMLocks) Lock(ctx context.Context, region string, vmID int) (unlock func(), err error) {
+	actual, _ := v.locks.LoadOrStore(region+"/"+strconv.Itoa(vmID), make(chan struct{}, 1))
+	held := actual.(chan struct{})
 
-// Unlock method unlocks a VM by its name.
-func (v *VMLocks) Unlock(name string) {
-	if actual, ok := v.locks.Load(name); ok {
-		actual.(*sync.Mutex).Unlock()
+	select {
+	case held <- struct{}{}:
+		return func() { <-held }, nil
+	case <-ctx.Done():
+		return nil, status.FromContextError(ctx.Err()).Err()
 	}
 }
 

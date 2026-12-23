@@ -669,8 +669,11 @@ func (d *ControllerService) ControllerPublishVolume(ctx context.Context, request
 		return nil, err
 	}
 
-	d.vmLocks.Lock(n.GetNodeName())
-	defer d.vmLocks.Unlock(n.GetNodeName())
+	unlock, err := d.vmLocks.Lock(ctx, vol.Cluster(), id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
 	if params.Replicate {
 		err = migrateReplication(ctx, cl, id, vol, d.vmID)
@@ -765,8 +768,11 @@ func (d *ControllerService) ControllerUnpublishVolume(ctx context.Context, reque
 		}
 	}
 
-	d.vmLocks.Lock(n.GetNodeName())
-	defer d.vmLocks.Unlock(n.GetNodeName())
+	unlock, err := d.vmLocks.Lock(ctx, vol.Cluster(), id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
 	mc := metrics.NewMetricContext("detachVolume")
 	if err := detachVolume(ctx, cl, id, vol); mc.ObserveRequest(err) != nil {
@@ -1146,7 +1152,7 @@ func (d *ControllerService) ControllerExpandVolume(ctx context.Context, request 
 
 	// FIXME: check current size and skip resize if not needed
 
-	id, lun, err := getVMByAttachedVolume(ctx, cl, vol)
+	id, err := getVMByAttachedVolume(ctx, cl, vol)
 	if err != nil || id == 0 {
 		if errors.Is(err, errVirtualMachineNotFound) {
 			klog.V(3).InfoS("ControllerExpandVolume: volume is not published, cannot resize unpublished volumeID", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
@@ -1159,10 +1165,24 @@ func (d *ControllerService) ControllerExpandVolume(ctx context.Context, request 
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
+	unlock, err := d.vmLocks.Lock(ctx, vol.Cluster(), id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	// The volume may have been detached since the lookup, and its slot given to another one.
+	node, lun, err := findAttachedLun(ctx, cl, id, vol)
+	if err != nil {
+		klog.ErrorS(err, "ControllerExpandVolume: volume moved during the call", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "vmID", id)
+
+		return nil, status.Error(codes.Aborted, err.Error())
+	}
+
 	mc := metrics.NewMetricContext("expandVolume")
 
 	device := deviceNamePrefix + strconv.Itoa(lun)
-	if err = resizeVMDisk(ctx, cl, vol.Node(), id, device, fmt.Sprintf("%dM", volSizeBytes/MiB)); mc.ObserveRequest(err) != nil {
+	if err = resizeVMDisk(ctx, cl, node, id, device, fmt.Sprintf("%dM", volSizeBytes/MiB)); mc.ObserveRequest(err) != nil {
 		klog.ErrorS(err, "ControllerExpandVolume: failed to resize vm disk", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "vmID", id)
 
 		return nil, status.Error(codes.Internal, err.Error())
@@ -1216,7 +1236,7 @@ func (d *ControllerService) ControllerModifyVolume(ctx context.Context, request 
 		return nil, err
 	}
 
-	id, _, err := getVMByAttachedVolume(ctx, cl, vol)
+	id, err := getVMByAttachedVolume(ctx, cl, vol)
 	if err != nil || id == 0 {
 		if errors.Is(err, errVirtualMachineNotFound) {
 			klog.V(3).InfoS("ControllerModifyVolume: volume is not published, cannot modify unpublished volumeID", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
@@ -1228,6 +1248,12 @@ func (d *ControllerService) ControllerModifyVolume(ctx context.Context, request 
 
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+
+	unlock, err := d.vmLocks.Lock(ctx, vol.Cluster(), id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
 	klog.V(5).InfoS("ControllerModifyVolume: update volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "vmID", id, "parameters", params.ToCFG())
 

@@ -191,17 +191,15 @@ func getNodeForVolume(ctx context.Context, cl *proxmoxrest.Client, vol *volume.V
 	return nodes[0], nil
 }
 
-func getVMByAttachedVolume(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume) (int, int, error) {
+func getVMByAttachedVolume(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume) (int, error) {
 	nodes, err := volumeNodes(ctx, cl, vol)
 	if err != nil {
-		return 0, 0, err
+		return 0, err
 	}
 
 	if len(nodes) == 0 {
-		return 0, 0, fmt.Errorf("failed to find best zone: no nodes with the storage %s", vol.Storage())
+		return 0, fmt.Errorf("failed to find best zone: no nodes with the storage %s", vol.Storage())
 	}
-
-	lun := 0
 
 	resources, err := cl.Cluster().Resources().List(ctx, pxcluster.ListFilter{
 		Type:      pxcluster.ResourceTypeVM,
@@ -221,27 +219,24 @@ func getVMByAttachedVolume(ctx context.Context, cl *proxmoxrest.Client, vol *vol
 				return false, err
 			}
 
-			l, exist := toolsproxmox.VolumeLun(cfg, vol.Disk())
-			if exist {
-				lun = l
-			}
+			_, exist := toolsproxmox.VolumeLun(cfg, vol.Disk())
 
 			return exist, nil
 		},
 	})
 	if err != nil {
-		return 0, lun, err
+		return 0, err
 	}
 
 	if len(resources) == 0 {
-		return 0, 0, errVirtualMachineNotFound
+		return 0, errVirtualMachineNotFound
 	}
 
 	if vol.Node() == "" {
 		vol.SetNode(resources[0].Node)
 	}
 
-	return resources[0].VMID, lun, nil
+	return resources[0].VMID, nil
 }
 
 func getStorageContent(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume) (*storage.Volume, error) {
@@ -751,6 +746,26 @@ func detachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volu
 	return nil
 }
 
+// findAttachedLun returns the node of the VM and the lun that holds vol now.
+func findAttachedLun(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volume.Volume) (node string, lun int, err error) {
+	node, err = findVMNode(ctx, cl, id)
+	if err != nil {
+		return "", 0, fmt.Errorf("failed to find vm %d: %w", id, err)
+	}
+
+	cfg, err := toolsproxmox.GetVMCurrentConfig(ctx, cl, node, id)
+	if err != nil {
+		return "", 0, fmt.Errorf("failed to get vm config: %w", err)
+	}
+
+	lun, ok := toolsproxmox.VolumeLun(cfg, vol.Disk())
+	if !ok {
+		return "", 0, fmt.Errorf("volume %s is not attached to VM %d any more", vol.VolumeID(), id)
+	}
+
+	return node, lun, nil
+}
+
 func updateVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volume.Volume, options map[string]string) error {
 	node, err := findVMNode(ctx, cl, id)
 	if err != nil {
@@ -785,7 +800,7 @@ func updateVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volu
 }
 
 func waitAttachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volume.Volume) error {
-	err := retry.Constant(TaskTimeout*time.Second, retry.WithUnits(TaskStatusCheckInterval*time.Second)).Retry(func() error {
+	err := retry.Constant(TaskTimeout*time.Second, retry.WithUnits(TaskStatusCheckInterval*time.Second)).RetryWithContext(ctx, func(ctx context.Context) error {
 		node, err := findVMNode(ctx, cl, id)
 		if err != nil {
 			return fmt.Errorf("failed to get vm config: %v", err)
@@ -814,7 +829,7 @@ func waitAttachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *
 }
 
 func waitDetachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volume.Volume) error {
-	err := retry.Constant(TaskTimeout*time.Second, retry.WithUnits(TaskStatusCheckInterval*time.Second)).Retry(func() error {
+	err := retry.Constant(TaskTimeout*time.Second, retry.WithUnits(TaskStatusCheckInterval*time.Second)).RetryWithContext(ctx, func(ctx context.Context) error {
 		node, err := findVMNode(ctx, cl, id)
 		if err != nil {
 			if errors.Is(err, errVirtualMachineNotFound) {
