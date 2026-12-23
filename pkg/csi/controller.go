@@ -1346,6 +1346,13 @@ func (d *ControllerService) checkVolume(ctx context.Context, vol *volume.Volume)
 			return 0, status.Error(codes.Internal, err.Error())
 		}
 
+		// Proxmox reports a storage as "unknown" when its host stops sending statistics.
+		// Nothing was probed then, so this must not read as "the volume is gone": detach and
+		// delete would succeed without doing anything.
+		if len(nodes) == 0 {
+			return 0, status.Errorf(codes.Unavailable, "storage %s is not available on any node, cannot look up volume %s", vol.Storage(), vol.VolumeID())
+		}
+
 		for _, n := range nodes {
 			probeVol.SetNode(n)
 
