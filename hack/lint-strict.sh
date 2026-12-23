@@ -19,8 +19,9 @@ golangci-lint run -c .golangci.strict.yml --max-same-issues 0 --max-issues-per-l
 
 echo "== tiger"
 # go run exits 1 for findings and for a crash alike, so the summary line tells them apart.
-out=$(go run "$TIGER" check "$@" 2>&1) || true
-if [ -n "$out" ] && ! grep -q '^tiger: ' <<<"$out"; then
+tiger_rc=0
+out=$(go run "$TIGER" check "$@" 2>&1) || tiger_rc=$?
+if [ "$tiger_rc" -gt 1 ] || { [ "$tiger_rc" -eq 1 ] && ! grep -q '^tiger: ' <<<"$out"; }; then
 	echo "$out" >&2
 	echo "tiger did not finish" >&2
 	exit 2
