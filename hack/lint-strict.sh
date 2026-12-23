@@ -15,7 +15,7 @@ TIGER_GATE=${TIGER_GATE:-E02 S02 S08 C02 T02}
 [ $# -gt 0 ] || set -- ./pkg/... ./cmd/...
 
 rc=0
-golangci-lint run -c .golangci.strict.yml --max-same-issues 0 --max-issues-per-linter 0 "$@" 2>/dev/null || rc=1
+golangci-lint run -c .golangci.strict.yml --max-same-issues 0 --max-issues-per-linter 0 "$@" || rc=1
 
 echo "== tiger"
 # go run exits 1 for findings and for a crash alike, so the summary line tells them apart.

@@ -75,7 +75,7 @@ var benchOps = []benchOp{
 // maxCalls is a budget at 100 VMs, so that a change for the worse fails.
 func TestCost(t *testing.T) {
 	maxTime := map[string]time.Duration{"create": 200 * time.Millisecond, "publish": 400 * time.Millisecond, "unpublish": 300 * time.Millisecond, "delete": 300 * time.Millisecond}
-	maxCalls := map[string]int{"create": 7, "publish": 111, "expand": 110, "modify": 109, "unpublish": 10, "delete": 6}
+	maxCalls := map[string]int{"create": 7, "publish": 212, "expand": 110, "modify": 109, "unpublish": 10, "delete": 6}
 
 	t.Logf("%-10s %5s %6s %6s %9s %8s", "call", "VMs", "vols", "reqs", "KiB read", "time")
 
@@ -103,8 +103,8 @@ func TestCost(t *testing.T) {
 
 				limit := maxTime[op.name]
 
-				if op.name == "publish" { // it reads the config of every VM, three per 20ms
-					limit += time.Duration(size.vms) * 7 * time.Millisecond
+				if op.name == "publish" { // it reads current and pending config of every VM, three per 20ms
+					limit += time.Duration(size.vms) * 14 * time.Millisecond
 				}
 
 				if limit > 0 && o.End.Sub(o.Start) > limit {

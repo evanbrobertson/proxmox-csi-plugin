@@ -167,6 +167,10 @@ func NewService(tb testing.TB, w *World, rt http.RoundTripper) *csi.ControllerSe
 
 	// go-proxmox-rest has no option for a custom transport.
 	field := reflect.ValueOf(cl).Elem().FieldByName("rc")
+	if !field.IsValid() {
+		tb.Fatal("sim: go-proxmox-rest Client no longer has unexported field rc")
+	}
+
 	(*(**resty.Client)(unsafe.Pointer(field.UnsafeAddr()))).SetTransport(rt)
 
 	svc.ProxmoxPool().Set(region, cl)

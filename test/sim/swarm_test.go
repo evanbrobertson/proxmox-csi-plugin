@@ -213,7 +213,12 @@ func (w *swarm) change(v *volume) {
 	v.maxSize = size
 
 	begin(w.Go("expand "+v.name, w.expandFn(v.id, size)), func(err error) {
-		if disk := w.W.Vol(v.storage, "pve-1", v.disk()); err == nil && disk.Size < size {
+		if err != nil {
+			return
+		}
+
+		// A concurrent remove may have deleted the volume while expand's final poll was in flight.
+		if disk := w.W.Vol(v.storage, "pve-1", v.disk()); disk != nil && disk.Size < size {
 			w.failf("expand %s to %d succeeded, but it is %d", v.name, size, disk.Size)
 		}
 	})
@@ -404,7 +409,7 @@ var swarmProfiles = map[string]swarmConfig{
 	"hotplug": {actions: 60, workers: 4, hotplug: 0.3, faults: Faults{MaxLatency: 100 * time.Millisecond}},
 	"overlap": {actions: 150, workers: 8, faults: Faults{MaxLatency: 200 * time.Millisecond}},
 	"storage": {actions: 60, workers: 4, statsLoss: 0.1},
-	"hostile": {actions: 80, workers: 8, hotplug: 0.2, faults: Faults{Error: 0.1, Lost: 0.1, MaxLatency: time.Second}},
+	"hostile": {actions: 80, workers: 8, hotplug: 0.2, statsLoss: 0.1, faults: Faults{Error: 0.1, Lost: 0.1, MaxLatency: time.Second}},
 }
 
 // TestSwarm runs random workloads that stay clear of the known bugs. SIM_SEED replays one
@@ -412,7 +417,12 @@ var swarmProfiles = map[string]swarmConfig{
 func TestSwarm(t *testing.T) {
 	t.Parallel()
 
-	from, count := envInt("SIM_FROM", 1), envInt("SIM_SEEDS", 40)
+	defCount := 40
+	if testing.Short() {
+		defCount = 5
+	}
+
+	from, count := envInt("SIM_FROM", 1), envInt("SIM_SEEDS", defCount)
 	if seed := envInt("SIM_SEED", 0); seed > 0 {
 		from, count = seed, 1
 	}
@@ -433,7 +443,12 @@ func TestSwarm(t *testing.T) {
 // TestSwarmIsDeterministic runs seeds twice: equal hashes mean every request, reply, fault and
 // time was the same.
 func TestSwarmIsDeterministic(t *testing.T) {
-	for seed := range uint64(20) {
+	seeds := uint64(20)
+	if testing.Short() {
+		seeds = 4
+	}
+
+	for seed := range seeds {
 		_, a, _ := runSwarm(t, seed, swarmProfiles["hostile"])
 		_, b, _ := runSwarm(t, seed, swarmProfiles["hostile"])
 

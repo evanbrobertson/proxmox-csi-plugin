@@ -103,14 +103,23 @@ func startControllerAt(t *testing.T, url, tokenID, secret string) (cl proto.Cont
 	_ = l.Close() //nolint:errcheck
 
 	sock := filepath.Join(dir, "csi.sock")
-	cmd := exec.CommandContext(t.Context(), bin, "-csi-address=unix://"+sock, "-cloud-config="+filepath.Join(dir, "cloud.yaml"),
+
+	// Use a dedicated cancelable context rather than t.Context() so t.Cleanup handlers
+	// registered later (such as lab volume cleanup) run while the controller is still alive.
+	cmdCtx, stopCmd := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(cmdCtx, bin, "-csi-address=unix://"+sock, "-cloud-config="+filepath.Join(dir, "cloud.yaml"),
 		"-kubeconfig="+filepath.Join(dir, "kube.yaml"), "-metrics-address="+addr)
 
 	if err := cmd.Start(); err != nil {
+		stopCmd()
 		t.Fatal(err)
 	}
 
-	t.Cleanup(func() { _ = cmd.Wait() }) //nolint:errcheck // killed by the test's context
+	t.Cleanup(func() {
+		stopCmd()
+
+		_ = cmd.Wait() //nolint:errcheck
+	})
 
 	conn, err := grpc.NewClient("unix://"+sock, grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(grpc.WaitForReady(true)))

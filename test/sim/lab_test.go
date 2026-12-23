@@ -266,9 +266,27 @@ func (l *lab) overtakeLab(method, suffix string, call, detach, attach func() err
 	}
 }
 
+// cleanupVolume registers a best-effort detach and delete for id so an early test failure
+// does not leave disks attached to the lab VMs.
+func (l *lab) cleanupVolume(id string, workers ...int) {
+	l.t.Helper()
+
+	l.t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		for _, w := range workers {
+			_, _ = l.ControllerUnpublishVolume(ctx, &proto.ControllerUnpublishVolumeRequest{VolumeId: id, NodeId: labNode(w)}) //nolint:errcheck
+		}
+
+		_, _ = l.DeleteVolume(ctx, &proto.DeleteVolumeRequest{VolumeId: id}) //nolint:errcheck
+	})
+}
+
 func TestLabPublishToSecondNode(t *testing.T) {
 	l := newLab(t)
 	a := l.volume(labName("pub-a"))
+	l.cleanupVolume(a, 1, 2)
 
 	l.must(l.attach(a, 1))
 	err := l.attach(a, 2)
@@ -287,6 +305,8 @@ func TestLabPublishToSecondNode(t *testing.T) {
 func TestLabExpandHoldsSlot(t *testing.T) {
 	l := newLab(t)
 	a, b := l.volume(labName("exp-a")), l.volume(labName("exp-b"))
+	l.cleanupVolume(a, 1)
+	l.cleanupVolume(b, 1)
 
 	_, err := l.publish(a, 1)
 	l.must(err)
@@ -314,10 +334,12 @@ func TestLabModifyHoldsSlot(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			l := newLab(t)
 			a := l.volume(labName(fmt.Sprintf("mod-a%d", tc.worker)))
+			l.cleanupVolume(a, 1, tc.worker)
 			next := a
 
 			if tc.worker == 1 {
 				next = l.volume(labName("mod-b"))
+				l.cleanupVolume(next, 1)
 			}
 
 			_, err := l.publish(a, 1)
@@ -355,6 +377,7 @@ func TestLabStorageUnknown(t *testing.T) {
 
 	run := func(verb string) { l.must(exec.CommandContext(context.Background(), stats, verb).Run()) }
 	a := l.volume(labName("stat-a"))
+	l.cleanupVolume(a, 1, 2)
 
 	_, err := l.publish(a, 1)
 	l.must(err)
@@ -381,7 +404,12 @@ func TestLabStorageUnknown(t *testing.T) {
 		time.Sleep(2 * time.Second)
 	}
 
-	t.Logf("the storage is %q %s after pvestatd stopped", storage(), time.Since(start).Round(time.Second))
+	st := storage()
+	t.Logf("the storage is %q %s after pvestatd stopped", st, time.Since(start).Round(time.Second))
+
+	if st == "available" {
+		t.Fatal("storage never left available after stopping pvestatd")
+	}
 
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
@@ -389,10 +417,16 @@ func TestLabStorageUnknown(t *testing.T) {
 	_, err = l.ControllerUnpublishVolume(ctx, &proto.ControllerUnpublishVolumeRequest{VolumeId: a, NodeId: labNode(1)})
 	t.Logf("detach from VM 101: %v; it is still on %v", err, l.slots(101, a))
 
+	if status.Code(err) != codes.Unavailable {
+		t.Errorf("detach with storage unknown: %v, want Unavailable", err)
+	}
+
 	run("start")
 
-	for storage() != "available" {
-		time.Sleep(time.Second)
+	for end := time.Now().Add(2 * time.Minute); storage() != "available"; time.Sleep(time.Second) {
+		if time.Now().After(end) {
+			t.Fatalf("storage stayed %q after restarting pvestatd", storage())
+		}
 	}
 
 	if err == nil {

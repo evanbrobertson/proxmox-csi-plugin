@@ -251,6 +251,51 @@ func TestPublishNeedsEveryConfig(t *testing.T) {
 	})
 }
 
+// A failed hotplug left in another VM's pending config will attach on its next reboot,
+// so a second VM must not attach the same volume.
+func TestPublishRefusesPendingOnOtherVM(t *testing.T) {
+	w := sanCluster()
+	w.VMs[102].PendingSet["scsi1"] = "san:vm-9999-pvc-a,size=1G"
+
+	Run(t, 1, w, func(s *Sim) {
+		_, err := s.Publish(sanA, "worker-1", nil)
+		if status.Code(err) != codes.FailedPrecondition || len(w.DiskSlots(101, "san:vm-9999-pvc-a")) != 0 {
+			t.Errorf("publish with pending disk on VM 102: %v, want FailedPrecondition; VM 101 has %v", err, w.DiskSlots(101, "san:vm-9999-pvc-a"))
+		}
+	})
+}
+
+// Legacy shared-storage volume IDs still carry a zone segment; attach must still check VMs
+// on every other node.
+func TestPublishLegacySharedVolumeChecksAllNodes(t *testing.T) {
+	w := sanCluster()
+	w.VMs[102].Current["scsi1"] = "san:vm-9999-pvc-a,size=1G"
+	legacyID := region + "/pve-1/san/vm-9999-pvc-a"
+
+	Run(t, 1, w, func(s *Sim) {
+		_, err := s.Publish(legacyID, "worker-1", nil)
+		if status.Code(err) != codes.FailedPrecondition || len(w.DiskSlots(101, "san:vm-9999-pvc-a")) != 0 {
+			t.Errorf("publish legacy shared volume: %v, want FailedPrecondition; VM 101 has %v", err, w.DiskSlots(101, "san:vm-9999-pvc-a"))
+		}
+	})
+}
+
+// A static PV whose disk name carries a real guest's VMID (vm-102-disk-1) must not skip
+// that guest in the double-attach check.
+func TestPublishStaticPVChecksOwnerVM(t *testing.T) {
+	w := sanCluster()
+	w.Storages["san"].AddVol("", "vm-102-disk-1", gib)
+	w.VMs[102].Current["scsi1"] = "san:vm-102-disk-1,size=1G"
+	staticID := region + "//san/vm-102-disk-1"
+
+	Run(t, 1, w, func(s *Sim) {
+		_, err := s.Publish(staticID, "worker-1", nil)
+		if status.Code(err) != codes.FailedPrecondition || len(w.DiskSlots(101, "san:vm-102-disk-1")) != 0 {
+			t.Errorf("publish static PV still on VM 102: %v, want FailedPrecondition; VM 101 has %v", err, w.DiskSlots(101, "san:vm-102-disk-1"))
+		}
+	})
+}
+
 // What must not stop an attach: a node that is gone, and a disk with a similar name.
 func TestPublishIgnoresOthers(t *testing.T) {
 	w := sanCluster()
@@ -585,6 +630,28 @@ func TestTaskWarningIsSuccess(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A volume copy that ends with "WARNINGS: n" succeeded in Proxmox and must not be deleted.
+func TestCopyWarningKeepsVolume(t *testing.T) {
+	w := cluster()
+	w.Warnings, w.CopyTime = true, time.Second
+	w.Storages["local"].AddVol("pve-1", "vm-9999-pvc-src", gib)
+
+	req := createReq("pvc-clone", "local", "pve-1", gib)
+	req.VolumeContentSource = &proto.VolumeContentSource{Type: &proto.VolumeContentSource_Volume{
+		Volume: &proto.VolumeContentSource_VolumeSource{VolumeId: region + "/pve-1/local/vm-9999-pvc-src"},
+	}}
+
+	Run(t, 1, w, func(s *Sim) {
+		if _, err := s.Create(req); err != nil {
+			t.Fatalf("clone with task warnings failed: %v", err)
+		}
+
+		if v := w.Vol("local", "pve-1", "vm-9999-pvc-clone"); v == nil || v.Partial {
+			t.Errorf("cloned volume after warning: got %+v, want complete volume", v)
+		}
+	})
 }
 
 func TestKnownCreateIgnoresLimitAndSize(t *testing.T) {
