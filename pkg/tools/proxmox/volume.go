@@ -29,6 +29,30 @@ import (
 	volume "github.com/sergelogvinov/proxmox-csi-plugin/pkg/utils/volume"
 )
 
+// VolumeDetached reports whether the VM no longer has the volume. A VM that does not exist
+// has no volumes.
+func VolumeDetached(ctx context.Context, client *proxmoxrest.Client, vmID int, volID string) (bool, error) {
+	resources, err := client.Cluster().Resources().List(ctx, cluster.ListFilter{
+		Type:      cluster.ResourceTypeVM,
+		GuestType: "qemu",
+		VMID:      vmID,
+	})
+	if err != nil {
+		return false, fmt.Errorf("failed to find vm %d: %w", vmID, err)
+	}
+
+	if len(resources) == 0 {
+		return true, nil
+	}
+
+	cfgs, err := GetVMConfigs(ctx, client, resources[0].Node, vmID)
+	if err != nil {
+		return false, fmt.Errorf("failed to get config of vm %d: %w", vmID, err)
+	}
+
+	return cfgs.Detached(volID), nil
+}
+
 // WaitForVolumeDetach waits for the volume to be detached from the VM.
 // vmID is the Proxmox VM ID of the Kubernetes node that was using the volume.
 // If vmID is 0, the check is skipped (volume was not in use).
@@ -41,25 +65,12 @@ func WaitForVolumeDetach(ctx context.Context, client *proxmoxrest.Client, vmID i
 	defer ticker.Stop()
 
 	for {
-		resources, err := client.Cluster().Resources().List(ctx, cluster.ListFilter{
-			Type:      cluster.ResourceTypeVM,
-			GuestType: "qemu",
-			VMID:      vmID,
-		})
+		detached, err := VolumeDetached(ctx, client, vmID, volID)
 		if err != nil {
-			return fmt.Errorf("failed to find vm %d: %v", vmID, err)
+			return err
 		}
 
-		if len(resources) == 0 {
-			return nil
-		}
-
-		cfgs, err := GetVMConfigs(ctx, client, resources[0].Node, vmID)
-		if err != nil {
-			return fmt.Errorf("failed to get vm config for VMID %d: %v", vmID, err)
-		}
-
-		if cfgs.Detached(volID) {
+		if detached {
 			return nil
 		}
 

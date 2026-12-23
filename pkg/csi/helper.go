@@ -24,6 +24,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -191,20 +192,7 @@ func locationFromTopologyRequirement(tr *proto.TopologyRequirement) (region, zon
 		return "", ""
 	}
 
-	for _, top := range tr.GetPreferred() {
-		segment := top.GetSegments()
-
-		tsr, tsz := GetNodeTopology(segment)
-		if tsr != "" && tsz != "" {
-			return tsr, tsz
-		}
-
-		if tsr != "" && region == "" {
-			region = tsr
-		}
-	}
-
-	for _, top := range tr.GetRequisite() {
+	for _, top := range slices.Concat(tr.GetPreferred(), tr.GetRequisite()) {
 		segment := top.GetSegments()
 
 		tsr, tsz := GetNodeTopology(segment)

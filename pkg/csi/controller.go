@@ -538,43 +538,9 @@ func (d *ControllerService) DeleteVolume(ctx context.Context, request *csi.Delet
 		return nil, status.Error(codes.Internal, fmt.Sprintf("failed to delete replication: %s, %v", vol.VolumeID(), err))
 	}
 
-	_, node, err := d.findVolume(ctx, vol)
-	if err != nil {
-		if status.Code(err) == codes.NotFound {
-			klog.V(3).InfoS("DeleteVolume: zone or volume not found", "volumeID", vol.VolumeID())
-
-			// A retry after the record of a deleted volume could not be
-			// dropped finishes the job here.
-			if err := d.settleDeletedCopy(ctx, "DeleteVolume", cl, vol); err != nil {
-				return nil, err
-			}
-
-			return &csi.DeleteVolumeResponse{}, nil
-		}
-
-		klog.ErrorS(err, "DeleteVolume: failed to check volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
-
+	if err := d.deleteDisk(ctx, "DeleteVolume", cl, vol); err != nil {
 		return nil, err
 	}
-
-	// Note the copy recorded for the volume before deleting it, so that only
-	// that record is dropped afterwards, never a later claim of the target.
-	// The volume is deleted even when the record cannot be read.
-	copyClaim, copyErr := d.copyTasks.Lookup(ctx, vol)
-
-	mc := metrics.NewMetricContext("deleteVolume")
-	if err := toolsproxmox.DeleteStorageVolume(ctx, cl, node, vol.Storage(), vol.Disk()); mc.ObserveRequest(err) != nil {
-		klog.ErrorS(err, "DeleteVolume: failed to delete volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
-
-		return nil, status.Error(codes.Internal, fmt.Sprintf("failed to delete volume: %s, %v", vol.VolumeID(), err))
-	}
-
-	// A copy into the deleted volume, if one was recorded, is moot now.
-	if err := d.forgetCopy(ctx, "DeleteVolume", vol, copyClaim, copyErr); err != nil {
-		return nil, err
-	}
-
-	klog.V(3).InfoS("DeleteVolume: volume deleted", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
 
 	return &csi.DeleteVolumeResponse{}, nil
 }
@@ -1062,43 +1028,9 @@ func (d *ControllerService) DeleteSnapshot(ctx context.Context, request *csi.Del
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
-	_, node, err := d.findVolume(ctx, vol)
-	if err != nil {
-		if status.Code(err) == codes.NotFound {
-			klog.V(3).InfoS("DeleteSnapshot: zone or volume not found", "volumeID", vol.VolumeID())
-
-			// A retry after the record of a deleted volume could not be
-			// dropped finishes the job here.
-			if err := d.settleDeletedCopy(ctx, "DeleteSnapshot", cl, vol); err != nil {
-				return nil, err
-			}
-
-			return &csi.DeleteSnapshotResponse{}, nil
-		}
-
-		klog.ErrorS(err, "DeleteSnapshot: failed to check volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
-
+	if err := d.deleteDisk(ctx, "DeleteSnapshot", cl, vol); err != nil {
 		return nil, err
 	}
-
-	// Note the copy recorded for the volume before deleting it, so that only
-	// that record is dropped afterwards, never a later claim of the target.
-	// The volume is deleted even when the record cannot be read.
-	copyClaim, copyErr := d.copyTasks.Lookup(ctx, vol)
-
-	mc := metrics.NewMetricContext("deleteVolume")
-	if err := toolsproxmox.DeleteStorageVolume(ctx, cl, node, vol.Storage(), vol.Disk()); mc.ObserveRequest(err) != nil {
-		klog.ErrorS(err, "DeleteSnapshot: failed to delete volume", "cluster", vol.Cluster(), "volumeName", vol.Disk())
-
-		return nil, status.Error(codes.Internal, fmt.Sprintf("failed to delete volume: %s", vol.Disk()))
-	}
-
-	// A copy into the deleted volume, if one was recorded, is moot now.
-	if err := d.forgetCopy(ctx, "DeleteSnapshot", vol, copyClaim, copyErr); err != nil {
-		return nil, err
-	}
-
-	klog.V(3).InfoS("DeleteSnapshot: snapshot deleted", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
 
 	return &csi.DeleteSnapshotResponse{}, nil
 }
@@ -1532,6 +1464,46 @@ func (d *ControllerService) forgetCopy(ctx context.Context, op string, vol *volu
 
 		return status.Errorf(codes.Internal, "volume %s deleted, failed to delete its copy task record: %v", vol.VolumeID(), err)
 	}
+
+	return nil
+}
+
+// deleteDisk deletes the disk of a volume or a snapshot for the call op. A disk that is
+// already gone counts as deleted.
+func (d *ControllerService) deleteDisk(ctx context.Context, op string, cl *proxmoxrest.Client, vol *volume.Volume) error {
+	_, node, err := d.findVolume(ctx, vol)
+	if err != nil {
+		if status.Code(err) == codes.NotFound {
+			klog.V(3).InfoS(op+": zone or volume not found", "volumeID", vol.VolumeID())
+
+			// A retry after the record of a deleted volume could not be
+			// dropped finishes the job here.
+			return d.settleDeletedCopy(ctx, op, cl, vol)
+		}
+
+		klog.ErrorS(err, op+": failed to check volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
+
+		return err
+	}
+
+	// Note the copy recorded for the volume before deleting it, so that only
+	// that record is dropped afterwards, never a later claim of the target.
+	// The volume is deleted even when the record cannot be read.
+	copyClaim, copyErr := d.copyTasks.Lookup(ctx, vol)
+
+	mc := metrics.NewMetricContext("deleteVolume")
+	if err := toolsproxmox.DeleteStorageVolume(ctx, cl, node, vol.Storage(), vol.Disk()); mc.ObserveRequest(err) != nil {
+		klog.ErrorS(err, op+": failed to delete volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
+
+		return status.Error(codes.Internal, fmt.Sprintf("failed to delete volume: %s, %v", vol.VolumeID(), err))
+	}
+
+	// A copy into the deleted volume, if one was recorded, is moot now.
+	if err := d.forgetCopy(ctx, op, vol, copyClaim, copyErr); err != nil {
+		return err
+	}
+
+	klog.V(3).InfoS(op+": volume deleted", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
 
 	return nil
 }

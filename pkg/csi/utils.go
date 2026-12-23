@@ -1003,21 +1003,12 @@ func waitAttachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *
 
 func waitDetachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volume.Volume) error {
 	err := retry.Constant(TaskTimeout*time.Second, retry.WithUnits(TaskStatusCheckInterval*time.Second)).RetryWithContext(ctx, func(ctx context.Context) error {
-		node, err := findVMNode(ctx, cl, id)
+		detached, err := toolsproxmox.VolumeDetached(ctx, cl, id, vol.VolID())
 		if err != nil {
-			if errors.Is(err, errVirtualMachineNotFound) {
-				return nil
-			}
-
-			return fmt.Errorf("failed to get vm config: %v", err)
+			return err
 		}
 
-		cfgs, err := toolsproxmox.GetVMConfigs(ctx, cl, node, id)
-		if err != nil {
-			return fmt.Errorf("failed to get vm config: %v", err)
-		}
-
-		if !cfgs.Detached(vol.VolID()) {
+		if !detached {
 			return retry.ExpectedError(fmt.Errorf("volume %s still attached to VM %d", vol.VolumeID(), id))
 		}
 
