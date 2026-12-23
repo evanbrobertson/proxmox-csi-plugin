@@ -1398,7 +1398,7 @@ func (d *ControllerService) checkVolume(ctx context.Context, vol *volume.Volume)
 			return 0, status.Error(codes.Internal, err.Error())
 		}
 
-		nodes, err := storageNodes(ctx, cl, probeVol.Storage())
+		nodes, unseen, err := storageNodesByStatus(ctx, cl, probeVol.Storage())
 		if err != nil {
 			return 0, status.Error(codes.Internal, err.Error())
 		}
@@ -1425,6 +1425,11 @@ func (d *ControllerService) checkVolume(ctx context.Context, vol *volume.Volume)
 			klog.V(5).InfoS("checkVolume: determined node for volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "node", n)
 
 			return size, nil
+		}
+
+		// The same for one node: a replicated volume is only on some of them.
+		if len(unseen) > 0 {
+			return 0, status.Errorf(codes.Unavailable, "storage %s is not available on %s, cannot tell whether volume %s exists", vol.Storage(), strings.Join(unseen, ", "), vol.VolumeID())
 		}
 
 		return 0, status.Errorf(codes.NotFound, "volume %s not found in any node for storage %s", vol.VolumeID(), vol.Storage())

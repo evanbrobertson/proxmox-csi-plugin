@@ -153,23 +153,33 @@ func storageResource(ctx context.Context, cl *proxmoxrest.Client, storageID stri
 
 // storageNodes returns the nodes storageID is currently available on.
 func storageNodes(ctx context.Context, cl *proxmoxrest.Client, storageID string) ([]string, error) {
+	nodes, _, err := storageNodesByStatus(ctx, cl, storageID)
+
+	return nodes, err
+}
+
+// storageNodesByStatus returns the nodes storageID is currently available on, and those whose
+// own part of it cannot be looked at now. A shared storage has no such part: every node sees
+// the same volumes.
+func storageNodesByStatus(ctx context.Context, cl *proxmoxrest.Client, storageID string) (available, unseen []string, err error) {
 	resources, err := cl.Cluster().Resources().List(ctx, pxcluster.ListFilter{
 		Type:      pxcluster.ResourceTypeStorage,
 		StorageID: storageID,
-		Match: func(rs *pxcluster.Resource) (bool, error) {
-			return rs.Status == "available", nil
-		},
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	nodes := make([]string, 0, len(resources))
 	for _, rs := range resources {
-		nodes = append(nodes, rs.Node)
+		switch {
+		case rs.Status == "available":
+			available = append(available, rs.Node)
+		case rs.Shared == 0:
+			unseen = append(unseen, rs.Node)
+		}
 	}
 
-	return nodes, nil
+	return available, unseen, nil
 }
 
 // volumeNodes returns the candidate nodes for vol: its own node if set, otherwise
