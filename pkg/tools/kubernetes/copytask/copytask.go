@@ -330,7 +330,9 @@ func (t *Tracker) checkClaim(ctx context.Context, cl *proxmoxrest.Client, rec *r
 func (t *Tracker) wait(ctx context.Context, cl *proxmoxrest.Client, rec *record) error {
 	dst := rec.target
 
-	err := cl.Nodes(rec.node).Tasks().Wait(ctx, rec.upid, &tasks.WaitOptions{PollInterval: pollInterval, Timeout: waitTimeout})
+	err := toolsproxmox.IgnoreTaskWarnings(
+		cl.Nodes(rec.node).Tasks().Wait(ctx, rec.upid, &tasks.WaitOptions{PollInterval: pollInterval, Timeout: waitTimeout}),
+	)
 
 	// The call may have ended while waiting: settle the copy anyway.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)

@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/siderolabs/go-retry/retry"
@@ -247,63 +248,92 @@ func getVMByAttachedVolume(ctx context.Context, cl *proxmoxrest.Client, vol *vol
 	return resources[0].VMID, nil
 }
 
-// otherVMsWithVolume returns the VMs besides vmID that have vol on a slot, running or not.
-// It asks every VM that could have it, so it reads the configs in parallel. An error means
-// that the answer is not known. VMs on a node that left the cluster cannot be asked and do
-// not count: one dead node would block every attach.
+// otherVMsWithVolume returns the VMs besides vmID that have vol on a current or pending
+// SCSI slot, running or not. Both views are checked because a failed hotplug on another VM
+// stays in its pending config and attaches on that VM's next reboot. Configs are read in
+// parallel and the scan stops early on error. An error means the answer is not known. VMs
+// on a node reported "offline" cannot be queried and are skipped (assuming Proxmox HA
+// fencing prevents split-brain on shared storage); nodes with "unknown" status are still
+// checked.
 func otherVMsWithVolume(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume, vmID int) ([]int, error) {
 	resources, err := cl.Cluster().Resources().List(ctx, pxcluster.ListFilter{})
 	if err != nil {
 		return nil, err
 	}
 
-	offline := map[string]bool{}
+	var (
+		offline map[string]bool
+		shared  bool
+	)
 
 	for _, rs := range resources {
 		if rs.Type == string(pxcluster.ResourceTypeNode) && rs.Status == "offline" {
+			if offline == nil {
+				offline = make(map[string]bool)
+			}
+
 			offline[rs.Node] = true
+		}
+
+		if rs.Type == string(pxcluster.ResourceTypeStorage) && rs.Storage == vol.Storage() && rs.Shared != 0 {
+			shared = true
 		}
 	}
 
 	resources = slices.DeleteFunc(resources, func(rs pxcluster.Resource) bool {
+		// Skip the replication shadow VM (created with Name == vol.PV() and VMID == vol.VMID()),
+		// not real guests whose VMID happens to appear in a static PV name (e.g. vm-100-disk-1).
+		isShadow := vol.VMID() == strconv.Itoa(rs.VMID) && vol.PV() != "" && rs.Name == vol.PV()
+
 		return rs.Type != guestTypeQemu || rs.VMID == vmID || offline[rs.Node] ||
-			vol.VMID() == strconv.Itoa(rs.VMID) || (vol.Node() != "" && vol.Node() != rs.Node)
+			isShadow || (!shared && vol.Node() != "" && vol.Node() != rs.Node)
 	})
 
-	var wg sync.WaitGroup
+	if len(resources) == 0 {
+		return nil, nil
+	}
 
+	scanCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		wg   sync.WaitGroup
+		next atomic.Int64
+	)
+
+	volID := vol.VolID()
 	found := make([]bool, len(resources))
 	errs := make([]error, len(resources))
-	next := make(chan int)
+	workers := min(configReaders, len(resources))
 
-	for range configReaders {
+	for range workers {
 		wg.Go(func() {
-			for i := range next {
+			for i := int(next.Add(1) - 1); i < len(resources) && scanCtx.Err() == nil; i = int(next.Add(1) - 1) {
 				rs := resources[i]
 
-				cfg, err := toolsproxmox.GetVMCurrentConfig(ctx, cl, rs.Node, rs.VMID)
+				cfgs, err := toolsproxmox.GetVMConfigs(scanCtx, cl, rs.Node, rs.VMID)
 				if err != nil {
-					errs[i] = fmt.Errorf("failed to get config of vm %d: %w", rs.VMID, err)
+					if !errors.Is(err, context.Canceled) || ctx.Err() != nil {
+						errs[i] = fmt.Errorf("failed to get config of vm %d: %w", rs.VMID, err)
+					}
 
-					continue
+					cancel()
+
+					return
 				}
 
-				for _, drive := range cfg.SCSI {
-					found[i] = found[i] || drive.File == vol.VolID()
-				}
+				found[i] = hasSCSIFile(cfgs.Current, volID) || hasSCSIFile(cfgs.Pending, volID)
 			}
 		})
 	}
 
-	for i := range resources {
-		next <- i
-	}
-
-	close(next)
-
 	wg.Wait()
 
 	if err := errors.Join(errs...); err != nil {
+		return nil, err
+	}
+
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
@@ -316,6 +346,20 @@ func otherVMsWithVolume(ctx context.Context, cl *proxmoxrest.Client, vol *volume
 	}
 
 	return vms, nil
+}
+
+func hasSCSIFile(cfg *qemu.Config, volID string) bool {
+	if cfg == nil {
+		return false
+	}
+
+	for _, drive := range cfg.SCSI {
+		if drive.File == volID {
+			return true
+		}
+	}
+
+	return false
 }
 
 func getStorageContent(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume) (*storage.Volume, error) {

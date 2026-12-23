@@ -101,10 +101,10 @@ func MoveQemuDisk(ctx context.Context, client *proxmoxrest.Client, vol *volume.V
 		return fmt.Errorf("failed to copy pvc: %v", err)
 	}
 
-	if err := task.Wait(ctx, &tasks.WaitOptions{
+	if err := IgnoreTaskWarnings(task.Wait(ctx, &tasks.WaitOptions{
 		PollInterval: 15 * time.Second,
 		Timeout:      time.Duration(taskTimeout) * time.Second,
-	}); err != nil {
+	})); err != nil {
 		if failed, ok := errors.AsType[*tasks.FailedError](err); ok {
 			return fmt.Errorf("failed to copy disk, exit status: %s", failed.ExitStatus)
 		}

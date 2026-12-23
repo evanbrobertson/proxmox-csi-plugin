@@ -17,11 +17,19 @@ limitations under the License.
 package csi
 
 import (
+	"context"
 	"fmt"
+	"sync"
 	"testing"
+	"time"
 
 	proto "github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	volume "github.com/sergelogvinov/proxmox-csi-plugin/pkg/utils/volume"
 
 	corev1 "k8s.io/api/core/v1"
 )
@@ -222,4 +230,95 @@ func TestRoundUpSizeBytes(t *testing.T) {
 			assert.Equal(t, testCase.expected, expected)
 		})
 	}
+}
+
+func TestLocksBoundedAndIdempotent(t *testing.T) {
+	t.Parallel()
+
+	locks := NewLocks()
+
+	for i := range 100 {
+		vol, err := volume.NewVolumeFromVolumeID(fmt.Sprintf("cluster-1//san/vm-9999-pvc-%d", i))
+		require.NoError(t, err)
+
+		unlock, err := locks.LockVolume(t.Context(), vol)
+		require.NoError(t, err)
+
+		// Calling unlock twice must be safe and must not corrupt the entry count.
+		unlock()
+		unlock()
+	}
+
+	locks.mu.Lock()
+	remaining := len(locks.entries)
+	locks.mu.Unlock()
+	assert.Equal(t, 0, remaining, "released locks must not stay in the map")
+}
+
+func TestLocksCancelReclaimsEntry(t *testing.T) {
+	t.Parallel()
+
+	locks := NewLocks()
+
+	unlock, err := locks.LockVM(t.Context(), "cluster-1", 101)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+
+	_, err = locks.LockVM(ctx, "cluster-1", 101)
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+
+	// Already-canceled context must fail immediately without leaking an entry.
+	_, err = locks.LockVM(ctx, "cluster-1", 102)
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+
+	unlock()
+
+	locks.mu.Lock()
+	remaining := len(locks.entries)
+	locks.mu.Unlock()
+	assert.Equal(t, 0, remaining, "all entries must be reclaimed after unlock and cancel")
+}
+
+func TestLocksConcurrentContention(t *testing.T) {
+	t.Parallel()
+
+	locks := NewLocks()
+	active := 0
+	maxActive := 0
+
+	var (
+		mu sync.Mutex
+		wg sync.WaitGroup
+	)
+
+	for range 16 {
+		wg.Go(func() {
+			for range 20 {
+				unlock, err := locks.LockVM(t.Context(), "cluster-1", 101)
+				require.NoError(t, err)
+
+				mu.Lock()
+				active++
+				maxActive = max(maxActive, active)
+				mu.Unlock()
+
+				mu.Lock()
+				active--
+				mu.Unlock()
+
+				unlock()
+			}
+		})
+	}
+
+	wg.Wait()
+
+	assert.Equal(t, 1, maxActive, "at most one caller may hold the VM lock")
+
+	locks.mu.Lock()
+	remaining := len(locks.entries)
+	locks.mu.Unlock()
+	assert.Equal(t, 0, remaining, "all entries must be reclaimed after contention")
 }

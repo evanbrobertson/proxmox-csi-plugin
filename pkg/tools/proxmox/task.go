@@ -36,18 +36,28 @@ const (
 	taskFastTime = 5 * time.Second
 )
 
-// WaitTask waits until t ends. Most tasks end within a second, so it polls quickly at first
-// and falls back to the library's interval for long ones. Like Proxmox, it counts a task
-// that ended with warnings as successful.
-func WaitTask(ctx context.Context, t *task.Task, timeout time.Duration) error {
-	err := t.Wait(ctx, &tasks.WaitOptions{PollInterval: taskFastPoll, Timeout: min(taskFastTime, timeout)})
-	if timeout > taskFastTime && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-		err = t.Wait(ctx, &tasks.WaitOptions{Timeout: timeout - taskFastTime})
-	}
-
+// IgnoreTaskWarnings returns nil when err is a Proxmox task that ended with warnings,
+// which Proxmox itself counts as successful (PVE::UPID::status_is_error).
+func IgnoreTaskWarnings(err error) error {
 	if failed, ok := errors.AsType[*tasks.FailedError](err); ok && strings.HasPrefix(failed.ExitStatus, "WARNINGS: ") {
 		return nil
 	}
 
 	return err
+}
+
+// WaitTask waits until t ends. Most tasks end within a second, so it polls quickly at first
+// and falls back to the library's interval for long ones. Like Proxmox, it counts a task
+// that ended with warnings as successful.
+func WaitTask(ctx context.Context, t *task.Task, timeout time.Duration) error {
+	if timeout <= 0 {
+		return context.DeadlineExceeded
+	}
+
+	err := t.Wait(ctx, &tasks.WaitOptions{PollInterval: taskFastPoll, Timeout: min(taskFastTime, timeout)})
+	if timeout > taskFastTime && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+		err = t.Wait(ctx, &tasks.WaitOptions{Timeout: timeout - taskFastTime})
+	}
+
+	return IgnoreTaskWarnings(err)
 }

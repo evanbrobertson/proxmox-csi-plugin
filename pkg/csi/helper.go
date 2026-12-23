@@ -56,16 +56,25 @@ const (
 	AnnotationProxmoxInstanceID = Group + "/instance-id"
 )
 
+type lockEntry struct {
+	ch   chan struct{}
+	refs int
+}
+
 // Locks serializes the changes to one VM and to one volume. Every call that reads a VM's
 // disks and then writes to a slot has to hold the VM's lock across both, or the slot can
-// change hands in between.
+// change hands in between. Entries are deleted once no caller holds or waits on them, so
+// memory stays bounded by the number of concurrent calls.
 type Locks struct {
-	locks sync.Map
+	mu      sync.Mutex
+	entries map[string]*lockEntry
 }
 
 // NewLocks creates a new instance of Locks.
 func NewLocks() *Locks {
-	return &Locks{}
+	return &Locks{
+		entries: make(map[string]*lockEntry),
+	}
 }
 
 // LockVM locks a VM. It gives up when ctx ends.
@@ -76,18 +85,52 @@ func (l *Locks) LockVM(ctx context.Context, region string, vmID int) (unlock fun
 // LockVolume keeps two calls from attaching one volume to two VMs, for which each would hold
 // a different VM lock. A call that needs both takes this one first.
 func (l *Locks) LockVolume(ctx context.Context, vol *volume.Volume) (unlock func(), err error) {
-	return l.lock(ctx, "volume/"+vol.Cluster()+"/"+vol.Node()+"/"+vol.Storage()+"/"+vol.Disk())
+	return l.lock(ctx, "volume/"+vol.VolumeID())
 }
 
 func (l *Locks) lock(ctx context.Context, key string) (unlock func(), err error) {
-	actual, _ := l.locks.LoadOrStore(key, make(chan struct{}, 1))
-	held := actual.(chan struct{})
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+
+	l.mu.Lock()
+	if l.entries == nil {
+		l.entries = make(map[string]*lockEntry)
+	}
+
+	e := l.entries[key]
+	if e == nil {
+		e = &lockEntry{ch: make(chan struct{}, 1)}
+		l.entries[key] = e
+	}
+
+	e.refs++
+	l.mu.Unlock()
 
 	select {
-	case held <- struct{}{}:
-		return func() { <-held }, nil
+	case e.ch <- struct{}{}:
+		var once sync.Once
+
+		return func() {
+			once.Do(func() {
+				<-e.ch
+				l.release(key, e)
+			})
+		}, nil
 	case <-ctx.Done():
+		l.release(key, e)
+
 		return nil, status.FromContextError(ctx.Err()).Err()
+	}
+}
+
+func (l *Locks) release(key string, e *lockEntry) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	e.refs--
+	if e.refs == 0 {
+		delete(l.entries, key)
 	}
 }
 
