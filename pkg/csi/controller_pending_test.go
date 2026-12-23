@@ -228,3 +228,72 @@ func (ts *configuredTestSuite) TestControllerUnpublishVolumePendingOverOtherVolu
 	ts.Require().Contains(ts.currentConfig().SCSI[1].File, "vm-9999-pvc-123")
 	ts.Require().Contains(ts.pendingConfig(pending).SCSI[1].File, "vm-9999-pvc-123")
 }
+
+// The configs of guests that have nothing to do with the volume must not stop its attach.
+func (ts *configuredTestSuite) TestControllerPublishVolumeOtherGuestConfigs() {
+	tests := []struct {
+		msg   string
+		setup func(pending *testcluster.PendingConfig)
+	}{
+		{"ValueRejectedByTheLibrary", func(pending *testcluster.PendingConfig) {
+			pending.SetPending(101, "net1", "virtio=BC:24:11:61:A1:2E,bridge=vmbr0,rate=12.5")
+		}},
+		{"GuestOfRemovedNode", func(pending *testcluster.PendingConfig) {
+			pending.AddLeftoverGuest("pve-old", 991)
+		}},
+	}
+
+	for _, testCase := range tests {
+		ts.Run(testCase.msg, func() {
+			ts.SetupTest()
+			testCase.setup(testcluster.SetupPendingConfig(ts.T(), ts.fake, ts.s.ProxmoxPool(), "cluster-1"))
+
+			// The volume is on shared storage, so the guests of every node are checked.
+			request := pendingTestPublishRequest()
+			request.VolumeId = "cluster-1//smb/9999/vm-9999-volume-smb.raw"
+
+			_, err := ts.s.ControllerPublishVolume(ts.T().Context(), request)
+			ts.Require().NoError(err)
+		})
+	}
+}
+
+// The replication VM of a volume has the volume on a disk and is not a reason to refuse the
+// attach, also while Proxmox does not list its name yet.
+func (ts *configuredTestSuite) TestControllerPublishVolumeReplicationVMWithoutName() {
+	pending := testcluster.SetupPendingConfig(ts.T(), ts.fake, ts.s.ProxmoxPool(), "cluster-1")
+	pending.HideName(9999)
+
+	ts.fake.Node("pve-1").AddVM(9999, &qemu.Config{
+		Name: "pvc-unpublished",
+		SCSI: map[int]qemu.Drive{0: {File: "local-lvm:vm-9999-pvc-unpublished"}},
+	})
+
+	_, err := ts.s.ControllerPublishVolume(ts.T().Context(), pendingTestPublishRequest())
+	ts.Require().NoError(err)
+}
+
+func (ts *configuredTestSuite) TestControllerPublishVolumeAttachedToAnotherVM() {
+	tests := []struct {
+		msg    string
+		attach func(pending *testcluster.PendingConfig)
+	}{
+		{"Current", func(*testcluster.PendingConfig) {
+			ts.fake.Node("pve-1").AddVM(200, &qemu.Config{SATA: map[int]qemu.Drive{3: {File: "local-lvm:vm-9999-pvc-unpublished", Size: "1G"}}})
+		}},
+		{"PendingOnly", func(pending *testcluster.PendingConfig) {
+			ts.fake.Node("pve-1").AddVM(200, &qemu.Config{Name: "other"})
+			pending.SetPending(200, "scsi2", "file=local-lvm:vm-9999-pvc-unpublished,size=1G")
+		}},
+	}
+
+	for _, testCase := range tests {
+		ts.Run(testCase.msg, func() {
+			ts.SetupTest()
+			testCase.attach(testcluster.SetupPendingConfig(ts.T(), ts.fake, ts.s.ProxmoxPool(), "cluster-1"))
+
+			_, err := ts.s.ControllerPublishVolume(ts.T().Context(), pendingTestPublishRequest())
+			ts.Require().Equal(status.Errorf(codes.FailedPrecondition, "volume %s is still attached to VM [200]", pendingTestVolume), err)
+		})
+	}
+}

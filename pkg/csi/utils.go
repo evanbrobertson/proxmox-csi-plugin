@@ -210,98 +210,70 @@ func getNodeForVolume(ctx context.Context, cl *proxmoxrest.Client, vol *volume.V
 	return nodes[0], nil
 }
 
+// getVMByAttachedVolume returns the VM that has vol on a disk now.
 func getVMByAttachedVolume(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume) (int, error) {
-	nodes, err := volumeNodes(ctx, cl, vol)
+	vms, err := vmsWithVolume(ctx, cl, vol, 0)
 	if err != nil {
 		return 0, err
 	}
 
-	if len(nodes) == 0 {
-		return 0, fmt.Errorf("failed to find best zone: no nodes with the storage %s", vol.Storage())
+	for _, vm := range vms {
+		if vm.current {
+			return vm.id, nil
+		}
 	}
 
-	resources, err := cl.Cluster().Resources().List(ctx, pxcluster.ListFilter{
-		Type:      pxcluster.ResourceTypeVM,
-		GuestType: guestTypeQemu,
-		Match: func(rs *pxcluster.Resource) (bool, error) {
-			// Skip the storage owner VM (e.g., 9999), as the VM uses for the replications
-			if vol.VMID() == strconv.Itoa(rs.VMID) {
-				return false, nil
-			}
-
-			if !slices.Contains(nodes, rs.Node) {
-				return false, nil
-			}
-
-			cfg, err := toolsproxmox.GetVMCurrentConfig(ctx, cl, rs.Node, rs.VMID)
-			if err != nil {
-				return false, err
-			}
-
-			_, exist := toolsproxmox.VolumeLun(cfg, vol.Disk())
-
-			return exist, nil
-		},
-	})
-	if err != nil {
-		return 0, err
-	}
-
-	if len(resources) == 0 {
-		return 0, errVirtualMachineNotFound
-	}
-
-	if vol.Node() == "" {
-		vol.SetNode(resources[0].Node)
-	}
-
-	return resources[0].VMID, nil
+	return 0, errVirtualMachineNotFound
 }
 
-// otherVMsWithVolume returns the VMs besides vmID that have vol on a current or pending
-// disk slot, running or not. Both views are checked because a failed hotplug on another VM
-// stays in its pending config and attaches on that VM's next reboot. Configs are read in
-// parallel and the scan stops early on error. An error means the answer is not known. VMs
-// on a node reported "offline" cannot be queried and are skipped (assuming Proxmox HA
-// fencing prevents split-brain on shared storage); nodes with "unknown" status are still
-// checked.
-func otherVMsWithVolume(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume, vmID int) ([]int, error) {
+// attachedVM is a VM that has a volume on one of its disks.
+type attachedVM struct {
+	id   int
+	name string
+	// current is false when only a failed hotplug has the volume. It attaches on the VM's
+	// next reboot.
+	current bool
+}
+
+// vmsWithVolume returns the VMs besides exceptID that have vol on a disk, running or not.
+// Configs are read in parallel and the scan stops early on error. An error means the answer
+// is not known.
+//
+// A VM on an offline node cannot be asked and is skipped: Proxmox HA fences such a node, but
+// without HA the VM may still run there. A VM on a node that Proxmox does not list is only a
+// config file that was left behind when the node was removed from the cluster.
+func vmsWithVolume(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume, exceptID int) ([]attachedVM, error) {
 	resources, err := cl.Cluster().Resources().List(ctx, pxcluster.ListFilter{})
 	if err != nil {
 		return nil, err
 	}
 
 	var (
-		offline map[string]bool
-		shared  bool
+		online []string
+		local  bool
 	)
 
 	for _, rs := range resources {
-		if rs.Type == string(pxcluster.ResourceTypeNode) && rs.Status == "offline" {
-			if offline == nil {
-				offline = make(map[string]bool)
+		switch rs.Type {
+		case string(pxcluster.ResourceTypeNode):
+			if rs.Status != "offline" {
+				online = append(online, rs.Node)
 			}
-
-			offline[rs.Node] = true
+		case string(pxcluster.ResourceTypeStorage):
+			if rs.Storage == vol.Storage() && rs.Shared == 0 {
+				local = true
+			}
 		}
+	}
 
-		if rs.Type == string(pxcluster.ResourceTypeStorage) && rs.Storage == vol.Storage() && rs.Shared != 0 {
-			shared = true
-		}
+	if len(online) == 0 {
+		return nil, errors.New("no node of the cluster is online")
 	}
 
 	resources = slices.DeleteFunc(resources, func(rs pxcluster.Resource) bool {
-		// Skip the replication shadow VM (created with Name == vol.PV() and VMID == vol.VMID()),
-		// not real guests whose VMID happens to appear in a static PV name (e.g. vm-100-disk-1).
-		isShadow := vol.VMID() == strconv.Itoa(rs.VMID) && vol.PV() != "" && rs.Name == vol.PV()
-
-		return rs.Type != guestTypeQemu || rs.VMID == vmID || offline[rs.Node] ||
-			isShadow || (!shared && vol.Node() != "" && vol.Node() != rs.Node)
+		return rs.Type != guestTypeQemu || rs.VMID == exceptID || !slices.Contains(online, rs.Node) ||
+			(local && vol.Node() != "" && vol.Node() != rs.Node)
 	})
-
-	if len(resources) == 0 {
-		return nil, nil
-	}
 
 	scanCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -311,17 +283,15 @@ func otherVMsWithVolume(ctx context.Context, cl *proxmoxrest.Client, vol *volume
 		next atomic.Int64
 	)
 
-	volID := vol.VolID()
-	found := make([]bool, len(resources))
+	found := make([]attachedVM, len(resources))
 	errs := make([]error, len(resources))
-	workers := min(configReaders, len(resources))
 
-	for range workers {
+	for range min(configReaders, len(resources)) {
 		wg.Go(func() {
 			for i := int(next.Add(1) - 1); i < len(resources) && scanCtx.Err() == nil; i = int(next.Add(1) - 1) {
 				rs := resources[i]
 
-				cfgs, err := toolsproxmox.GetVMConfigs(scanCtx, cl, rs.Node, rs.VMID)
+				use, err := toolsproxmox.GetVolumeUse(scanCtx, cl, rs.Node, rs.VMID, vol.VolID())
 				if err != nil {
 					if !errors.Is(err, context.Canceled) || ctx.Err() != nil {
 						errs[i] = fmt.Errorf("failed to get config of vm %d: %w", rs.VMID, err)
@@ -332,7 +302,9 @@ func otherVMsWithVolume(ctx context.Context, cl *proxmoxrest.Client, vol *volume
 					return
 				}
 
-				found[i] = hasDisk(cfgs.Current, volID) || hasDisk(cfgs.Pending, volID)
+				if (use.Current || use.Pending) && !isReplicationVM(vol, rs.VMID, use.Name) {
+					found[i] = attachedVM{id: rs.VMID, name: use.Name, current: use.Current}
+				}
 			}
 		})
 	}
@@ -347,33 +319,14 @@ func otherVMsWithVolume(ctx context.Context, cl *proxmoxrest.Client, vol *volume
 		return nil, err
 	}
 
-	var vms []int
-
-	for i, rs := range resources {
-		if found[i] {
-			vms = append(vms, rs.VMID)
-		}
-	}
-
-	return vms, nil
+	return slices.DeleteFunc(found, func(vm attachedVM) bool { return vm.id == 0 }), nil
 }
 
-// hasDisk reports whether cfg has volID on any bus. The plugin itself only uses SCSI, but a
-// static volume can be the disk of a VM that somebody else set up.
-func hasDisk(cfg *qemu.Config, volID string) bool {
-	if cfg == nil {
-		return false
-	}
-
-	for _, drives := range []map[int]qemu.Drive{cfg.SCSI, cfg.VirtIO, cfg.SATA, cfg.IDE} {
-		for _, drive := range drives {
-			if drive.File == volID {
-				return true
-			}
-		}
-	}
-
-	return false
+// isReplicationVM reports whether a VM is the one that holds the replication jobs of vol. It
+// never runs. The VMID is not enough: the disk name of a static volume, such as
+// vm-100-disk-1, has the VMID of a real guest.
+func isReplicationVM(vol *volume.Volume, vmID int, name string) bool {
+	return vol.VMID() == strconv.Itoa(vmID) && vol.PV() != "" && name == vol.PV()
 }
 
 func getStorageContent(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume) (*storage.Volume, error) {
@@ -697,7 +650,19 @@ func deleteReplication(ctx context.Context, cl *proxmoxrest.Client, vol *volume.
 		GuestType: guestTypeQemu,
 		VMID:      id,
 		Match: func(rs *pxcluster.Resource) (bool, error) {
-			return rs.Name == vol.PV(), nil
+			name := rs.Name
+
+			// Proxmox lists a VM without its name until the first statistics of it arrive.
+			if name == "" {
+				use, err := toolsproxmox.GetVolumeUse(ctx, cl, rs.Node, rs.VMID, vol.VolID())
+				if err != nil {
+					return false, fmt.Errorf("failed to get config of vm %d: %w", rs.VMID, err)
+				}
+
+				name = use.Name
+			}
+
+			return isReplicationVM(vol, rs.VMID, name), nil
 		},
 	})
 	if err != nil {

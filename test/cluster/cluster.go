@@ -275,7 +275,7 @@ func SetupFakeCluster(t *testing.T, pool *pxpool.ProxmoxPool, opts ...fakeapi.Cl
 		SMBios1: &qemu.SMBios1{UUID: "11833f4c-341f-4bd3-aad7-f7abed000002"},
 	}, fakeapi.WithStatus(qemu.VMStatusRunning))
 
-	pool.Set("cluster-1", cl.Client(t))
+	SetupPendingConfig(t, cl, pool, "cluster-1")
 
 	return cl
 }

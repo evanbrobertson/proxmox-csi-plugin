@@ -18,6 +18,8 @@ package proxmox
 
 import (
 	"context"
+	"fmt"
+	"regexp"
 	"strings"
 
 	proxmoxrest "github.com/sergelogvinov/go-proxmox-rest"
@@ -56,6 +58,71 @@ func GetVMConfigs(ctx context.Context, client *proxmoxrest.Client, node string, 
 	}
 
 	return &VMConfigs{Current: current, Pending: pending}, nil
+}
+
+// diskKey matches the config keys that hold a guest's disks. The plugin itself only uses SCSI,
+// but a static volume can be the disk of a VM that somebody else set up.
+var diskKey = regexp.MustCompile(`^(scsi|virtio|sata|ide)\d+$`)
+
+// VolumeUse is what the configuration of a guest says about one volume.
+type VolumeUse struct {
+	// Name is the name of the guest.
+	Name string
+	// Current is set when a disk of the guest has the volume now.
+	Current bool
+	// Pending is set when a pending change adds the volume, as a hotplug that failed does.
+	Pending bool
+}
+
+// GetVolumeUse looks for the volume volID on the disks of a guest. It compares the raw values
+// and does not decode the rest of the configuration: qemu.Config rejects some valid ones, such
+// as a network rate of 12.5, and this is asked of guests the plugin has nothing to do with.
+func GetVolumeUse(ctx context.Context, client *proxmoxrest.Client, node string, vmID int, volID string) (VolumeUse, error) {
+	var items []struct {
+		Key     string `url:"key"`
+		Value   any    `url:"value"`
+		Pending any    `url:"pending"`
+	}
+
+	if err := client.Get(ctx, fmt.Sprintf("/nodes/%s/qemu/%d/pending", node, vmID), &items, nil); err != nil {
+		return VolumeUse{}, err
+	}
+
+	// Proxmox always lists at least the digest. Without this check a reply that could not be
+	// read would look like a guest without disks.
+	if len(items) == 0 || items[0].Key == "" {
+		return VolumeUse{}, fmt.Errorf("empty configuration of vm %d on node %s", vmID, node)
+	}
+
+	var use VolumeUse
+
+	for _, item := range items {
+		switch {
+		case item.Key == "name" && item.Value != nil:
+			use.Name = fmt.Sprint(item.Value)
+		case diskKey.MatchString(item.Key):
+			use.Current = use.Current || driveHasVolume(item.Value, volID)
+			use.Pending = use.Pending || driveHasVolume(item.Pending, volID)
+		}
+	}
+
+	return use, nil
+}
+
+// driveHasVolume reports whether a raw drive value, such as "san:vm-1-disk-0,size=1G", is volID.
+func driveHasVolume(value any, volID string) bool {
+	drive, ok := value.(string)
+	if !ok {
+		return false
+	}
+
+	for option := range strings.SplitSeq(drive, ",") {
+		if strings.TrimPrefix(option, "file=") == volID {
+			return true
+		}
+	}
+
+	return false
 }
 
 // VolumeLun reports whether a SCSI disk of cfg is the volume pvc, returning

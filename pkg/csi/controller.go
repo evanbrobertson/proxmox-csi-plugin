@@ -677,7 +677,7 @@ func (d *ControllerService) ControllerPublishVolume(ctx context.Context, request
 
 	// Kubernetes attaches a volume to its next node while the detach from the last one still
 	// fails, so this check is what keeps the volume from two VMs.
-	others, err := otherVMsWithVolume(ctx, cl, vol, id)
+	others, err := vmsWithVolume(ctx, cl, vol, id)
 	if err != nil {
 		klog.ErrorS(err, "ControllerPublishVolume: failed to check whether another vm has the volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
 
@@ -685,9 +685,14 @@ func (d *ControllerService) ControllerPublishVolume(ctx context.Context, request
 	}
 
 	if len(others) > 0 {
-		klog.InfoS("ControllerPublishVolume: volume is attached to another vm", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "vmID", id, "attachedTo", others)
+		attachedTo := make([]int, 0, len(others))
+		for _, vm := range others {
+			attachedTo = append(attachedTo, vm.id)
+		}
 
-		return nil, status.Errorf(codes.FailedPrecondition, "volume %s is still attached to VM %v", vol.VolumeID(), others)
+		klog.InfoS("ControllerPublishVolume: volume is attached to another vm", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "vmID", id, "attachedTo", attachedTo)
+
+		return nil, status.Errorf(codes.FailedPrecondition, "volume %s is still attached to VM %v", vol.VolumeID(), attachedTo)
 	}
 
 	unlock, err := d.locks.LockVM(ctx, vol.Cluster(), id)

@@ -34,7 +34,7 @@ import (
 	"github.com/sergelogvinov/go-proxmox-rest/fakeapi"
 )
 
-var guestPath = regexp.MustCompile(`^/nodes/[^/]+/qemu/(\d+)/(config|unlink)$`)
+var guestPath = regexp.MustCompile(`^/nodes/[^/]+/qemu/(\d+)/(config|unlink|pending)$`)
 
 // PendingConfig fronts a fake Proxmox cluster with the pending-config
 // semantics fakeapi does not model. The fake's own guest config is the
@@ -43,10 +43,15 @@ var guestPath = regexp.MustCompile(`^/nodes/[^/]+/qemu/(\d+)/(config|unlink)$`)
 // the way Proxmox does: pending values replace or add keys, pending
 // deletions hide them.
 //
-// It also serves PUT .../unlink, which fakeapi lacks, as a config deletion.
+// It also serves what fakeapi lacks: PUT .../unlink, as a config deletion, and
+// GET .../pending.
 type PendingConfig struct {
 	mu  sync.Mutex
 	vms map[int]*pendingVM
+	// nameless holds the guests that /cluster/resources lists without a name.
+	nameless map[int]bool
+	// leftovers holds the node of guests whose node is not in the cluster any more.
+	leftovers map[int]string
 
 	proxy  *httputil.ReverseProxy
 	client *proxmoxrest.Client
@@ -102,8 +107,10 @@ func NewPendingConfig(t *testing.T, cl *fakeapi.Cluster) *PendingConfig {
 	}
 
 	p := &PendingConfig{
-		vms:   map[int]*pendingVM{},
-		proxy: httputil.NewSingleHostReverseProxy(upstream),
+		vms:       map[int]*pendingVM{},
+		nameless:  map[int]bool{},
+		leftovers: map[int]string{},
+		proxy:     httputil.NewSingleHostReverseProxy(upstream),
 	}
 
 	srv := httptest.NewServer(p)
@@ -152,6 +159,24 @@ func (p *PendingConfig) FailHotplug(vmid int) {
 	p.vm(vmid).hotplugErr = true
 }
 
+// HideName lists guest vmid in /cluster/resources without its name, as Proxmox does until the
+// first statistics of the guest arrive.
+func (p *PendingConfig) HideName(vmid int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.nameless[vmid] = true
+}
+
+// AddLeftoverGuest lists guest vmid in /cluster/resources on a node that is not a member of
+// the cluster, as Proxmox does when a node is removed and its guest configs stay behind.
+func (p *PendingConfig) AddLeftoverGuest(node string, vmid int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.leftovers[vmid] = node
+}
+
 // Hotplugs returns how many disk hotplugs (POST .../config with a disk key)
 // guest vmid has received, failed or not.
 func (p *PendingConfig) Hotplugs(vmid int) int {
@@ -163,6 +188,12 @@ func (p *PendingConfig) Hotplugs(vmid int) int {
 
 // ServeHTTP implements http.Handler.
 func (p *PendingConfig) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/cluster/resources" {
+		p.resources(w, r)
+
+		return
+	}
+
 	match := guestPath.FindStringSubmatch(r.URL.Path)
 	if match == nil {
 		p.proxy.ServeHTTP(w, r)
@@ -174,6 +205,8 @@ func (p *PendingConfig) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	endpoint := match[2]
 
 	switch {
+	case endpoint == "pending":
+		p.pendingItems(w, r, vmid)
 	case endpoint == "unlink" && r.Method == http.MethodPut:
 		p.unlink(w, r, vmid)
 	case endpoint == "config" && r.Method == http.MethodPut:
@@ -285,7 +318,87 @@ func (p *PendingConfig) unlink(w http.ResponseWriter, r *http.Request, vmid int)
 	p.proxy.ServeHTTP(w, configReq)
 }
 
+func (p *PendingConfig) resources(w http.ResponseWriter, r *http.Request) {
+	forward(p, w, r, func(entries []map[string]any) any {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+
+		for _, entry := range entries {
+			if vmid, ok := entry["vmid"].(float64); ok && p.nameless[int(vmid)] {
+				delete(entry, "name")
+			}
+		}
+
+		if kind := r.URL.Query().Get("type"); kind == "" || kind == "vm" {
+			for vmid, node := range p.leftovers {
+				entries = append(entries, map[string]any{
+					"id": "qemu/" + strconv.Itoa(vmid), "type": "qemu", "vmid": vmid, "node": node, "status": "unknown",
+				})
+			}
+		}
+
+		return entries
+	})
+}
+
 func (p *PendingConfig) pendingView(w http.ResponseWriter, r *http.Request, vmid int) {
+	forward(p, w, r, func(cfg map[string]any) any {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+
+		if vm, ok := p.vms[vmid]; ok {
+			for key, value := range vm.values {
+				cfg[key] = value
+			}
+
+			for key := range vm.deletions {
+				delete(cfg, key)
+			}
+		}
+
+		return cfg
+	})
+}
+
+// pendingItems serves GET .../pending: one item for each key, with its current value, its
+// pending value and whether it is pending deletion.
+func (p *PendingConfig) pendingItems(w http.ResponseWriter, r *http.Request, vmid int) {
+	configReq := r.Clone(r.Context())
+	configReq.URL.Path = strings.TrimSuffix(r.URL.Path, "/pending") + "/config"
+
+	forward(p, w, configReq, func(cfg map[string]any) any {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+
+		items := make([]map[string]any, 0, len(cfg))
+		vm := p.vm(vmid)
+
+		for key, value := range cfg {
+			item := map[string]any{"key": key, "value": value}
+			if vm.deletions[key] {
+				item["delete"] = 1
+			}
+
+			if pending, ok := vm.values[key]; ok {
+				item["pending"] = pending
+			}
+
+			items = append(items, item)
+		}
+
+		for key, value := range vm.values {
+			if _, ok := cfg[key]; !ok {
+				items = append(items, map[string]any{"key": key, "pending": value})
+			}
+		}
+
+		return items
+	})
+}
+
+// forward passes a request on to the fake cluster and lets change edit the data of the reply.
+// An error of the fake cluster is passed back unchanged.
+func forward[T any](p *PendingConfig, w http.ResponseWriter, r *http.Request, change func(data T) any) {
 	rec := httptest.NewRecorder()
 	p.proxy.ServeHTTP(rec, r)
 
@@ -296,28 +409,16 @@ func (p *PendingConfig) pendingView(w http.ResponseWriter, r *http.Request, vmid
 	}
 
 	var response struct {
-		Data map[string]any `json:"data"`
+		Data T `json:"data"`
 	}
 
-	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil || response.Data == nil {
-		copyResponse(w, rec)
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 
 		return
 	}
 
-	p.mu.Lock()
-	if vm, ok := p.vms[vmid]; ok {
-		for key, value := range vm.values {
-			response.Data[key] = value
-		}
-
-		for key := range vm.deletions {
-			delete(response.Data, key)
-		}
-	}
-	p.mu.Unlock()
-
-	writeJSON(w, http.StatusOK, response)
+	writeJSON(w, http.StatusOK, map[string]any{"data": change(response.Data)})
 }
 
 func isDiskKey(key string) bool {
