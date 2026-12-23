@@ -185,6 +185,53 @@ func TestDeleteWithoutStorageStats(t *testing.T) {
 	})
 }
 
+// A replicated volume has no zone in its ID and is only on some nodes. When the storage is
+// unknown on one of those, the other nodes cannot tell that the volume is gone.
+func TestStorageUnknownOnOneNode(t *testing.T) {
+	const disk = "vm-9999-pvc-rep"
+
+	w := cluster()
+	zfs := w.AddStorage("zfs", "zfspool", false)
+	zfs.AddVol("pve-1", disk, gib)
+
+	Run(t, 1, w, func(s *Sim) {
+		id := region + "//zfs/" + disk
+
+		_, err := s.Publish(id, "worker-1", nil)
+		must(t, err)
+
+		zfs.NoStats["pve-1"] = true
+
+		if err := s.Unpublish(id, "worker-1"); status.Code(err) != codes.Unavailable {
+			t.Errorf("unpublish: %v, want Unavailable; the volume is on %v", err, w.DiskSlots(101, "zfs:"+disk))
+		}
+
+		if err := s.Do("delete", s.deleteFn(id)); status.Code(err) != codes.Unavailable {
+			t.Errorf("delete: %v, want Unavailable", err)
+		}
+
+		clear(zfs.NoStats)
+		must(t, s.Unpublish(id, "worker-1"))
+		must(t, s.Do("delete", s.deleteFn(id)))
+
+		if w.Vol("zfs", "pve-1", disk) != nil || len(w.DiskSlots(101, "zfs:"+disk)) != 0 {
+			t.Error("the retries have to detach and delete the volume")
+		}
+	})
+}
+
+// Every node sees the same volumes of a shared storage, so one that can be asked is enough.
+func TestSharedStorageUnknownOnOneNode(t *testing.T) {
+	w := sanCluster()
+
+	Run(t, 1, w, func(s *Sim) {
+		w.Storages["san"].NoStats["pve-1"] = true
+
+		must(t, s.Do("delete", s.deleteFn(sanA)))
+		must(t, s.Do("delete again", s.deleteFn(sanA)))
+	})
+}
+
 // CSI: a volume published to another node must be refused with FAILED_PRECONDITION. This is
 // the only guard: Kubernetes starts the next attach while the last detach still fails.
 func TestPublishToSecondNode(t *testing.T) {
@@ -296,6 +343,24 @@ func TestPublishStaticPVChecksOwnerVM(t *testing.T) {
 	})
 }
 
+// The disk of a VM that the plugin did not set up can be on any bus.
+func TestPublishChecksEveryBus(t *testing.T) {
+	for _, slot := range []string{"scsi1", "virtio1", "sata1", "ide1"} {
+		t.Run(slot, func(t *testing.T) {
+			w := sanCluster()
+			w.Storages["san"].AddVol("", "vm-102-disk-1", gib)
+			w.VMs[102].Current[slot] = "san:vm-102-disk-1,size=1G"
+
+			Run(t, 1, w, func(s *Sim) {
+				_, err := s.Publish(region+"//san/vm-102-disk-1", "worker-1", nil)
+				if status.Code(err) != codes.FailedPrecondition || len(w.DiskSlots(101, "san:vm-102-disk-1")) != 0 {
+					t.Errorf("publish: %v, want FailedPrecondition; VM 101 has %v", err, w.DiskSlots(101, "san:vm-102-disk-1"))
+				}
+			})
+		})
+	}
+}
+
 // What must not stop an attach: a node that is gone, and a disk with a similar name.
 func TestPublishIgnoresOthers(t *testing.T) {
 	w := sanCluster()
@@ -311,8 +376,6 @@ func TestPublishIgnoresOthers(t *testing.T) {
 	})
 }
 
-// Expand resolves volume -> slot, then resizes the slot, without the VM lock. A detach
-// and an attach in between put another volume into that slot.
 // overtake tries to run detach and then attach to their ends while op waits in the middle of
 // its work, then lets op finish. A lock that covers op makes them wait for it instead.
 func (s *Sim) overtake(op *Op, detachFn, attachFn func(context.Context) error) {
@@ -340,6 +403,8 @@ func (s *Sim) overtake(op *Op, detachFn, attachFn func(context.Context) error) {
 	s.Finish(op)
 }
 
+// Expand looks up the slot of the volume and then resizes the slot. A detach and an attach in
+// between would put another volume into it.
 func TestExpandHoldsSlot(t *testing.T) {
 	w := sanCluster()
 

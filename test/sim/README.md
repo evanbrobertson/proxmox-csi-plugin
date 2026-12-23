@@ -4,7 +4,7 @@ These tests run the plugin's own controller code against a model of the Proxmox 
 
 ```bash
 go test ./test/sim/                                    # everything, about a minute
-go test -short ./test/sim/                             # without building the controller binary
+go test -short ./test/sim/                             # fewer random runs, and no build of the controller
 go test -race ./test/sim/
 SIM_STRICT=1 go test ./test/sim/ -run Known            # every known bug as an ordinary failure
 SIM_SEEDS=2000 go test ./test/sim/ -run 'TestSwarm$'   # more random runs
