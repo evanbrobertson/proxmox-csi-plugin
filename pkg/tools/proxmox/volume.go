@@ -32,7 +32,7 @@ import (
 // WaitForVolumeDetach waits for the volume to be detached from the VM.
 // vmID is the Proxmox VM ID of the Kubernetes node that was using the volume.
 // If vmID is 0, the check is skipped (volume was not in use).
-func WaitForVolumeDetach(ctx context.Context, client *proxmoxrest.Client, vmID int, pvc string) error {
+func WaitForVolumeDetach(ctx context.Context, client *proxmoxrest.Client, vmID int, volID string) error {
 	if vmID == 0 {
 		return nil
 	}
@@ -59,7 +59,7 @@ func WaitForVolumeDetach(ctx context.Context, client *proxmoxrest.Client, vmID i
 			return fmt.Errorf("failed to get vm config for VMID %d: %v", vmID, err)
 		}
 
-		if cfgs.Detached(pvc) {
+		if cfgs.Detached(volID) {
 			return nil
 		}
 
@@ -75,12 +75,12 @@ func WaitForVolumeDetach(ctx context.Context, client *proxmoxrest.Client, vmID i
 // for the deletion task to complete if Proxmox runs it as a background
 // task instead of completing it synchronously.
 func DeleteStorageVolume(ctx context.Context, client *proxmoxrest.Client, node, storageID, disk string) error {
-	task, err := client.Nodes(node).Storage().Content(storageID).Delete(ctx, disk, 0)
+	task, err := client.Nodes(node).Storage().Content(storageID).Delete(ctx, disk, ServerWait)
 	if err != nil {
 		return err
 	}
 
-	if err := task.Wait(ctx, nil); err != nil {
+	if err := WaitTask(ctx, task, 30*time.Second); err != nil {
 		if failed, ok := errors.AsType[*tasks.FailedError](err); ok {
 			return fmt.Errorf("exit status: %s", failed.ExitStatus)
 		}
@@ -101,10 +101,10 @@ func MoveQemuDisk(ctx context.Context, client *proxmoxrest.Client, vol *volume.V
 		return fmt.Errorf("failed to copy pvc: %v", err)
 	}
 
-	if err := task.Wait(ctx, &tasks.WaitOptions{
+	if err := IgnoreTaskWarnings(task.Wait(ctx, &tasks.WaitOptions{
 		PollInterval: 15 * time.Second,
 		Timeout:      time.Duration(taskTimeout) * time.Second,
-	}); err != nil {
+	})); err != nil {
 		if failed, ok := errors.AsType[*tasks.FailedError](err); ok {
 			return fmt.Errorf("failed to copy disk, exit status: %s", failed.ExitStatus)
 		}

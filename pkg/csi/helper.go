@@ -17,6 +17,7 @@ limitations under the License.
 package csi
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/url"
@@ -31,8 +32,10 @@ import (
 
 	proto "github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/siderolabs/go-retry/retry"
+	"google.golang.org/grpc/status"
 
 	"github.com/sergelogvinov/proxmox-csi-plugin/pkg/utils/provider"
+	volume "github.com/sergelogvinov/proxmox-csi-plugin/pkg/utils/volume"
 
 	corev1 "k8s.io/api/core/v1"
 )
@@ -53,26 +56,82 @@ const (
 	AnnotationProxmoxInstanceID = Group + "/instance-id"
 )
 
-// VMLocks is a structure that protects to multiple VMs changes.
-type VMLocks struct {
-	locks sync.Map
+type lockEntry struct {
+	ch   chan struct{}
+	refs int
 }
 
-// NewVMLocks creates a new instance of VMLocks.
-func NewVMLocks() *VMLocks {
-	return &VMLocks{}
+// Locks serializes the changes to one VM and to one volume. Every call that reads a VM's
+// disks and then writes to a slot has to hold the VM's lock across both, or the slot can
+// change hands in between. Entries are deleted once no caller holds or waits on them, so
+// memory stays bounded by the number of concurrent calls.
+type Locks struct {
+	mu      sync.Mutex
+	entries map[string]*lockEntry
 }
 
-// Lock method locks a VM by its name.
-func (v *VMLocks) Lock(name string) {
-	actual, _ := v.locks.LoadOrStore(name, &sync.Mutex{})
-	actual.(*sync.Mutex).Lock()
+// NewLocks creates a new instance of Locks.
+func NewLocks() *Locks {
+	return &Locks{
+		entries: make(map[string]*lockEntry),
+	}
 }
 
-// Unlock method unlocks a VM by its name.
-func (v *VMLocks) Unlock(name string) {
-	if actual, ok := v.locks.Load(name); ok {
-		actual.(*sync.Mutex).Unlock()
+// LockVM locks a VM. It gives up when ctx ends.
+func (l *Locks) LockVM(ctx context.Context, region string, vmID int) (unlock func(), err error) {
+	return l.lock(ctx, region+"/"+strconv.Itoa(vmID))
+}
+
+// LockVolume keeps two calls from attaching one volume to two VMs, for which each would hold
+// a different VM lock. A call that needs both takes this one first. The key has no zone,
+// because the ID of a shared volume can have one or not.
+func (l *Locks) LockVolume(ctx context.Context, vol *volume.Volume) (unlock func(), err error) {
+	return l.lock(ctx, "volume/"+vol.Region()+"/"+vol.VolID())
+}
+
+func (l *Locks) lock(ctx context.Context, key string) (unlock func(), err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+
+	l.mu.Lock()
+	if l.entries == nil {
+		l.entries = make(map[string]*lockEntry)
+	}
+
+	e := l.entries[key]
+	if e == nil {
+		e = &lockEntry{ch: make(chan struct{}, 1)}
+		l.entries[key] = e
+	}
+
+	e.refs++
+	l.mu.Unlock()
+
+	select {
+	case e.ch <- struct{}{}:
+		var once sync.Once
+
+		return func() {
+			once.Do(func() {
+				<-e.ch
+				l.release(key, e)
+			})
+		}, nil
+	case <-ctx.Done():
+		l.release(key, e)
+
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
+}
+
+func (l *Locks) release(key string, e *lockEntry) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	e.refs--
+	if e.refs == 0 {
+		delete(l.entries, key)
 	}
 }
 

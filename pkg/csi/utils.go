@@ -24,6 +24,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/siderolabs/go-retry/retry"
@@ -53,6 +55,10 @@ const (
 
 	// guestTypeQemu restricts a cluster.ListFilter to QEMU guests, excluding LXC containers.
 	guestTypeQemu = "qemu"
+
+	// configReaders is how many VM configs one call reads at the same time. pveproxy has
+	// three workers by default, so more does not make it faster.
+	configReaders = 4
 )
 
 // errVirtualMachineNotFound indicates that no matching VM was found in the Proxmox
@@ -60,6 +66,34 @@ const (
 // this package keeps one so call sites can distinguish "not published"/"already
 // gone" from a real API error, the same way they could against the legacy client.
 var errVirtualMachineNotFound = errors.New("virtual machine not found")
+
+// errVolumeMoved indicates that the VM no longer has the volume that it had when the call
+// looked it up.
+var errVolumeMoved = errors.New("volume is not attached to the virtual machine any more")
+
+// errConfigTaskRunning indicates that Proxmox still works on an earlier change of the VM.
+var errConfigTaskRunning = errors.New("a change of the virtual machine config is still running")
+
+// errNotSCSI indicates that the VM has the volume on a disk that the plugin did not attach.
+var errNotSCSI = errors.New("volume is already a disk of the virtual machine, but not a SCSI one")
+
+// attachedDisk is the slot of a VM that holds a volume, as of the configuration with digest.
+// Proxmox refuses a write that names another digest than the configuration has by then, so a
+// slot that changed hands in between is left alone. The locks of this process do not cover
+// that: the attacher and the resizer can run in different pods.
+type attachedDisk struct {
+	node   string
+	lun    int
+	drive  qemu.Drive
+	digest string
+}
+
+// configChanged is the end of the error of a write that names an outdated digest.
+const configChanged = "(file change by other user?)"
+
+// errStorageInactive indicates that a node cannot reach a storage now. Proxmox answers a request
+// for its volumes with an empty list then.
+var errStorageInactive = errors.New("storage is not active")
 
 // errStorageNotFound indicates that a storage is missing from the storage list,
 // either absent or not visible to the credentials.
@@ -144,104 +178,166 @@ func storageResource(ctx context.Context, cl *proxmoxrest.Client, storageID stri
 
 // storageNodes returns the nodes storageID is currently available on.
 func storageNodes(ctx context.Context, cl *proxmoxrest.Client, storageID string) ([]string, error) {
+	st, err := getStorageState(ctx, cl, storageID)
+
+	return st.available, err
+}
+
+// storageState is where a storage can be looked at now.
+type storageState struct {
+	// listed is false when no node has the storage: it is removed or disabled, or the
+	// credentials may not see it.
+	listed bool
+	shared bool
+	// available holds the nodes the storage is available on.
+	available []string
+	// unseen holds the nodes whose own part of the storage cannot be looked at. A shared
+	// storage has no such part: every node sees the same volumes.
+	unseen []string
+}
+
+func getStorageState(ctx context.Context, cl *proxmoxrest.Client, storageID string) (storageState, error) {
 	resources, err := cl.Cluster().Resources().List(ctx, pxcluster.ListFilter{
 		Type:      pxcluster.ResourceTypeStorage,
 		StorageID: storageID,
-		Match: func(rs *pxcluster.Resource) (bool, error) {
-			return rs.Status == "available", nil
-		},
 	})
+	if err != nil {
+		return storageState{}, err
+	}
+
+	st := storageState{listed: len(resources) > 0}
+
+	for _, rs := range resources {
+		st.shared = st.shared || rs.Shared != 0
+
+		switch {
+		case rs.Status == "available":
+			st.available = append(st.available, rs.Node)
+		case rs.Shared == 0:
+			st.unseen = append(st.unseen, rs.Node)
+		}
+	}
+
+	return st, nil
+}
+
+// getVMByAttachedVolume returns the VM that has vol on a disk now.
+func getVMByAttachedVolume(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume) (int, error) {
+	vms, err := vmsWithVolume(ctx, cl, vol, 0)
+	if err != nil {
+		return 0, err
+	}
+
+	for _, vm := range vms {
+		if vm.current {
+			return vm.id, nil
+		}
+	}
+
+	return 0, errVirtualMachineNotFound
+}
+
+// attachedVM is a VM that has a volume on one of its disks.
+type attachedVM struct {
+	id   int
+	name string
+	// current is false when only a failed hotplug has the volume. It attaches on the VM's
+	// next reboot.
+	current bool
+}
+
+// vmsWithVolume returns the VMs besides exceptID that have vol on a disk, running or not.
+// Configs are read in parallel and the scan stops early on error. An error means the answer
+// is not known.
+//
+// A VM on an offline node cannot be asked and is skipped: Proxmox HA fences such a node, but
+// without HA the VM may still run there. A VM on a node that Proxmox does not list is only a
+// config file that was left behind when the node was removed from the cluster.
+func vmsWithVolume(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume, exceptID int) ([]attachedVM, error) {
+	resources, err := cl.Cluster().Resources().List(ctx, pxcluster.ListFilter{})
 	if err != nil {
 		return nil, err
 	}
 
-	nodes := make([]string, 0, len(resources))
+	var (
+		online []string
+		local  bool
+	)
+
 	for _, rs := range resources {
-		nodes = append(nodes, rs.Node)
-	}
-
-	return nodes, nil
-}
-
-// volumeNodes returns the candidate nodes for vol: its own node if set, otherwise
-// every node the volume's storage is currently available on.
-func volumeNodes(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume) ([]string, error) {
-	if vol.Node() != "" {
-		return []string{vol.Node()}, nil
-	}
-
-	nodes, err := storageNodes(ctx, cl, vol.Storage())
-	if err != nil {
-		return nil, fmt.Errorf("failed to find zones for storage %s: %v", vol.Storage(), err)
-	}
-
-	return nodes, nil
-}
-
-func getNodeForVolume(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume) (string, error) {
-	nodes, err := volumeNodes(ctx, cl, vol)
-	if err != nil {
-		return "", err
-	}
-
-	if len(nodes) == 0 {
-		return "", fmt.Errorf("failed to find best zone for storage %s", vol.Storage())
-	}
-
-	return nodes[0], nil
-}
-
-func getVMByAttachedVolume(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume) (int, int, error) {
-	nodes, err := volumeNodes(ctx, cl, vol)
-	if err != nil {
-		return 0, 0, err
-	}
-
-	if len(nodes) == 0 {
-		return 0, 0, fmt.Errorf("failed to find best zone: no nodes with the storage %s", vol.Storage())
-	}
-
-	lun := 0
-
-	resources, err := cl.Cluster().Resources().List(ctx, pxcluster.ListFilter{
-		Type:      pxcluster.ResourceTypeVM,
-		GuestType: guestTypeQemu,
-		Match: func(rs *pxcluster.Resource) (bool, error) {
-			// Skip the storage owner VM (e.g., 9999), as the VM uses for the replications
-			if vol.VMID() == strconv.Itoa(rs.VMID) {
-				return false, nil
+		switch rs.Type {
+		case string(pxcluster.ResourceTypeNode):
+			if rs.Status != "offline" {
+				online = append(online, rs.Node)
 			}
-
-			if !slices.Contains(nodes, rs.Node) {
-				return false, nil
+		case string(pxcluster.ResourceTypeStorage):
+			if rs.Storage == vol.Storage() && rs.Shared == 0 {
+				local = true
 			}
+		}
+	}
 
-			cfg, err := toolsproxmox.GetVMCurrentConfig(ctx, cl, rs.Node, rs.VMID)
-			if err != nil {
-				return false, err
-			}
+	if len(online) == 0 {
+		return nil, errors.New("no node of the cluster is online")
+	}
 
-			l, exist := toolsproxmox.VolumeLun(cfg, vol.Disk())
-			if exist {
-				lun = l
-			}
-
-			return exist, nil
-		},
+	resources = slices.DeleteFunc(resources, func(rs pxcluster.Resource) bool {
+		return rs.Type != guestTypeQemu || rs.VMID == exceptID || !slices.Contains(online, rs.Node) ||
+			(local && vol.Node() != "" && vol.Node() != rs.Node)
 	})
-	if err != nil {
-		return 0, lun, err
+
+	scanCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		wg   sync.WaitGroup
+		next atomic.Int64
+	)
+
+	found := make([]attachedVM, len(resources))
+	errs := make([]error, len(resources))
+
+	for range min(configReaders, len(resources)) {
+		wg.Go(func() {
+			for i := int(next.Add(1) - 1); i < len(resources) && scanCtx.Err() == nil; i = int(next.Add(1) - 1) {
+				rs := resources[i]
+
+				use, err := toolsproxmox.GetVolumeUse(scanCtx, cl, rs.Node, rs.VMID, vol.VolID())
+				if err != nil {
+					if !errors.Is(err, context.Canceled) || ctx.Err() != nil {
+						errs[i] = fmt.Errorf("failed to get config of vm %d: %w", rs.VMID, err)
+					}
+
+					cancel()
+
+					return
+				}
+
+				if (use.Current || use.Pending) && !isReplicationVM(vol, rs.VMID, use.Name) {
+					found[i] = attachedVM{id: rs.VMID, name: use.Name, current: use.Current}
+				}
+			}
+		})
 	}
 
-	if len(resources) == 0 {
-		return 0, 0, errVirtualMachineNotFound
+	wg.Wait()
+
+	if err := errors.Join(errs...); err != nil {
+		return nil, err
 	}
 
-	if vol.Node() == "" {
-		vol.SetNode(resources[0].Node)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
-	return resources[0].VMID, lun, nil
+	return slices.DeleteFunc(found, func(vm attachedVM) bool { return vm.id == 0 }), nil
+}
+
+// isReplicationVM reports whether a VM is the one that holds the replication jobs of vol. It
+// never runs. The VMID is not enough: the disk name of a static volume, such as
+// vm-100-disk-1, has the VMID of a real guest.
+func isReplicationVM(vol *volume.Volume, vmID int, name string) bool {
+	return vol.VMID() == strconv.Itoa(vmID) && vol.PV() != "" && name == vol.PV()
 }
 
 func getStorageContent(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume) (*storage.Volume, error) {
@@ -249,11 +345,7 @@ func getStorageContent(ctx context.Context, cl *proxmoxrest.Client, vol *volume.
 		return nil, errors.New("node is required")
 	}
 
-	if _, err := cl.Nodes(vol.Node()).Storage().Status(ctx, vol.Storage()); err != nil {
-		if proxmoxrest.IsNotFound(err) {
-			return nil, errors.New(ErrorNotFound)
-		}
-
+	if err := checkStorageActive(ctx, cl, vol); err != nil {
 		return nil, err
 	}
 
@@ -271,6 +363,23 @@ func getStorageContent(ctx context.Context, cl *proxmoxrest.Client, vol *volume.
 	return nil, nil
 }
 
+func checkStorageActive(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume) error {
+	st, err := cl.Nodes(vol.Node()).Storage().Status(ctx, vol.Storage())
+	if err != nil {
+		if proxmoxrest.IsNotFound(err) {
+			return errors.New(ErrorNotFound)
+		}
+
+		return err
+	}
+
+	if !st.Active {
+		return fmt.Errorf("%w: storage %s, node %s", errStorageInactive, vol.Storage(), vol.Node())
+	}
+
+	return nil
+}
+
 func getVolumeSize(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume) (int64, error) {
 	st, err := getStorageContent(ctx, cl, vol)
 	if err != nil {
@@ -284,13 +393,27 @@ func getVolumeSize(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volu
 	return st.Size, nil
 }
 
-// revertPendingVolume discards the pending entries of pvc's failed hotplugs,
-// so the pending view no longer holds pvc in a slot it isn't current in.
-// Only pvc's own pending entries are touched.
-func revertPendingVolume(ctx context.Context, cl *proxmoxrest.Client, node string, id int, cfgs *toolsproxmox.VMConfigs, pvc string) error {
-	luns := cfgs.PendingOnly(pvc)
+// lookupVolume is getVolumeSize for a caller that takes ErrorNotFound for "the volume is gone".
+// The list is empty too when the node lost the storage after the first check, so it is checked
+// again.
+func lookupVolume(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume) (int64, error) {
+	size, err := getVolumeSize(ctx, cl, vol)
+	if err != nil && err.Error() == ErrorNotFound {
+		if err := checkStorageActive(ctx, cl, vol); err != nil {
+			return 0, err
+		}
+	}
+
+	return size, err
+}
+
+// revertPendingVolume discards the pending entries of the volume's failed hotplugs,
+// so the pending view no longer holds the volume in a slot it isn't current in.
+// Only its own pending entries are touched. It returns the configs as they are afterwards.
+func revertPendingVolume(ctx context.Context, cl *proxmoxrest.Client, node string, id int, cfgs *toolsproxmox.VMConfigs, volID string) (*toolsproxmox.VMConfigs, error) {
+	luns := cfgs.PendingOnly(volID)
 	if len(luns) == 0 {
-		return nil
+		return cfgs, nil
 	}
 
 	keys := make([]string, 0, len(luns))
@@ -298,19 +421,16 @@ func revertPendingVolume(ctx context.Context, cl *proxmoxrest.Client, node strin
 		keys = append(keys, deviceNamePrefix+strconv.Itoa(lun))
 	}
 
-	if err := cl.Nodes(node).Qemu().UpdateConfig(ctx, id, &qemu.Config{Revert: keys}); err != nil {
-		return fmt.Errorf("failed to revert pending disk %s: %v", strings.Join(keys, ","), err)
+	if err := cl.Nodes(node).Qemu().UpdateConfig(ctx, id, &qemu.Config{Revert: keys, Digest: cfgs.Current.Digest}); err != nil {
+		return nil, fmt.Errorf("failed to revert pending disk %s: %w", strings.Join(keys, ","), err)
 	}
 
-	for _, lun := range luns {
-		if current, ok := cfgs.Current.SCSI[lun]; ok {
-			cfgs.Pending.SCSI[lun] = current
-		} else {
-			delete(cfgs.Pending.SCSI, lun)
-		}
+	cfgs, err := toolsproxmox.GetVMConfigs(ctx, cl, node, id)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get vm config: %w", err)
 	}
 
-	return nil
+	return cfgs, nil
 }
 
 // generateWWN derives a deterministic 64-bit NAA-5 (IEEE Registered) World Wide
@@ -436,7 +556,7 @@ func prepareReplication(ctx context.Context, cl *proxmoxrest.Client, node string
 		return 0, err
 	}
 
-	if err := task.Wait(ctx, &tasks.WaitOptions{Timeout: 5 * time.Minute}); err != nil {
+	if err := toolsproxmox.WaitTask(ctx, task, 5*time.Minute); err != nil {
 		return 0, err
 	}
 
@@ -513,7 +633,7 @@ func migrateReplication(ctx context.Context, cl *proxmoxrest.Client, target int,
 		return fmt.Errorf("failed to migrate vm config: %v", err)
 	}
 
-	if err := task.Wait(ctx, &tasks.WaitOptions{Timeout: 5 * time.Minute}); err != nil {
+	if err := toolsproxmox.WaitTask(ctx, task, 5*time.Minute); err != nil {
 		return fmt.Errorf("unable to migrate virtual machine: %w", err)
 	}
 
@@ -533,7 +653,7 @@ func deleteVM(ctx context.Context, cl *proxmoxrest.Client, node string, vmid int
 			return fmt.Errorf("failed to stop vm %d: %v", vmid, err)
 		}
 
-		if err := task.Wait(ctx, &tasks.WaitOptions{Timeout: time.Minute}); err != nil {
+		if err := toolsproxmox.WaitTask(ctx, task, time.Minute); err != nil {
 			return fmt.Errorf("unable to stop vm %d: %w", vmid, err)
 		}
 	}
@@ -543,7 +663,7 @@ func deleteVM(ctx context.Context, cl *proxmoxrest.Client, node string, vmid int
 		return fmt.Errorf("cannot delete vm with id %d: %w", vmid, err)
 	}
 
-	if err := task.Wait(ctx, &tasks.WaitOptions{Timeout: time.Minute}); err != nil {
+	if err := toolsproxmox.WaitTask(ctx, task, time.Minute); err != nil {
 		return fmt.Errorf("unable to delete vm %d: %w", vmid, err)
 	}
 
@@ -565,7 +685,19 @@ func deleteReplication(ctx context.Context, cl *proxmoxrest.Client, vol *volume.
 		GuestType: guestTypeQemu,
 		VMID:      id,
 		Match: func(rs *pxcluster.Resource) (bool, error) {
-			return rs.Name == vol.PV(), nil
+			name := rs.Name
+
+			// Proxmox lists a VM without its name until the first statistics of it arrive.
+			if name == "" {
+				use, err := toolsproxmox.GetVolumeUse(ctx, cl, rs.Node, rs.VMID, vol.VolID())
+				if err != nil {
+					return false, fmt.Errorf("failed to get config of vm %d: %w", rs.VMID, err)
+				}
+
+				name = use.Name
+			}
+
+			return isReplicationVM(vol, rs.VMID, name), nil
 		},
 	})
 	if err != nil {
@@ -641,7 +773,8 @@ func attachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volu
 	// Clear this volume's own failed hotplugs first, so it never ends up on two
 	// slots. That also frees the slot of a failed hotplug for the retry below,
 	// instead of each retry using up a new lun until none is free.
-	if err := revertPendingVolume(ctx, cl, node, id, cfgs, vol.Disk()); err != nil {
+	cfgs, err = revertPendingVolume(ctx, cl, node, id, cfgs, vol.VolID())
+	if err != nil {
 		return nil, err
 	}
 
@@ -650,7 +783,7 @@ func attachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volu
 	// Only the current config counts. A volume that is current but pending
 	// deletion (a hot-unplug that failed) is still attached; the queued delete
 	// may detach it later, e.g. on the guest's next reboot.
-	lun, exist := toolsproxmox.VolumeLun(cfgs.Current, vol.Disk())
+	lun, exist := toolsproxmox.VolumeLun(cfgs.Current, vol.VolID())
 	if exist {
 		wwm = strings.TrimPrefix(cfgs.Current.SCSI[lun].WWN, "0x")
 		if wwm == "" {
@@ -661,19 +794,15 @@ func attachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volu
 			drive := cfgs.Current.SCSI[lun]
 			drive.WWN = "0x" + wwm
 
-			task, err := cl.Nodes(node).Qemu().AttachDrive(ctx, id, &qemu.AttachDriveOptions{
-				Drive:   deviceNamePrefix + strconv.Itoa(lun),
-				Options: drive,
-			})
-			if err != nil {
-				return nil, fmt.Errorf("unable to set disk wwn: %v, drive=%+v", err, drive)
-			}
-
-			if err := task.Wait(ctx, &tasks.WaitOptions{Timeout: 5 * time.Minute}); err != nil {
-				return nil, fmt.Errorf("unable to update virtual machine disk: %w", err)
+			if err := setDrive(ctx, cl, id, attachedDisk{node, lun, drive, cfgs.Current.Digest}); err != nil {
+				return nil, fmt.Errorf("unable to set disk wwn: %w, drive=%+v", err, drive)
 			}
 		}
 	} else {
+		if cfgs.OnOtherBus(vol.VolID()) {
+			return nil, fmt.Errorf("%w: volume %s, vm %d", errNotSCSI, vol.VolumeID(), id)
+		}
+
 		for lun = 1; lun < 30; lun++ {
 			if !cfgs.LunFree(lun) {
 				continue
@@ -682,19 +811,11 @@ func attachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volu
 			wwm = generateWWN(vol.PV(), lun)
 
 			drive := driveOptions(qemu.Drive{}, options)
-			drive.File = vol.Storage() + ":" + vol.Disk()
+			drive.File = vol.VolID()
 			drive.WWN = "0x" + wwm
 
-			task, err := cl.Nodes(node).Qemu().AttachDrive(ctx, id, &qemu.AttachDriveOptions{
-				Drive:   deviceNamePrefix + strconv.Itoa(lun),
-				Options: drive,
-			})
-			if err != nil {
-				return nil, fmt.Errorf("unable to attach disk: %v, drive=%+v", err, drive)
-			}
-
-			if err := task.Wait(ctx, &tasks.WaitOptions{Timeout: 5 * time.Minute}); err != nil {
-				return nil, fmt.Errorf("unable to attach virtual machine disk: %w", err)
+			if err := setDrive(ctx, cl, id, attachedDisk{node, lun, drive, cfgs.Current.Digest}); err != nil {
+				return nil, fmt.Errorf("unable to attach disk: %w, drive=%+v", err, drive)
 			}
 
 			if err := waitAttachVolume(ctx, cl, id, vol); err != nil {
@@ -734,58 +855,125 @@ func detachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volu
 
 	// A hotplug of this volume that failed (pending only) is reverted, not
 	// unlinked: the slot's current entry may be a different volume.
-	if err := revertPendingVolume(ctx, cl, node, id, cfgs, vol.Disk()); err != nil {
+	cfgs, err = revertPendingVolume(ctx, cl, node, id, cfgs, vol.VolID())
+	if err != nil {
 		return err
 	}
 
 	// Unlinking the current disk also retries a hot-unplug that failed
 	// (current, pending deletion).
-	if lun, ok := toolsproxmox.VolumeLun(cfgs.Current, vol.Disk()); ok {
+	if lun, ok := toolsproxmox.VolumeLun(cfgs.Current, vol.VolID()); ok {
 		device := deviceNamePrefix + strconv.Itoa(lun)
 
 		if err := cl.Nodes(node).Qemu().Unlink(ctx, id, &qemu.UnlinkOptions{IDList: []string{device}}); err != nil {
 			return fmt.Errorf("failed to unlink disk: %v", err)
+		}
+
+		return nil
+	}
+
+	return checkNoConfigTask(ctx, cl, node, id)
+}
+
+// checkNoConfigTask returns errConfigTaskRunning while a config change of the VM runs. When the
+// caller of an attach is gone, Proxmox goes on with it, and the disk is in no view of the config
+// until the task has the lock of the VM. A detach in that time must not say that the VM does not
+// have the volume. Proxmox lists the tasks of its own credentials without another permission.
+func checkNoConfigTask(ctx context.Context, cl *proxmoxrest.Client, node string, id int) error {
+	list, err := cl.Nodes(node).Tasks().List(ctx, &tasks.ListOptions{
+		Source:     tasks.SourceActive,
+		TypeFilter: "qmconfig",
+		VMID:       id,
+	})
+	if err != nil {
+		return fmt.Errorf("failed to list the tasks of vm %d: %w", id, err)
+	}
+
+	for _, task := range list {
+		if task.Status == "RUNNING" || task.Status == "" {
+			return fmt.Errorf("%w: vm %d, task %s", errConfigTaskRunning, id, task.UPID)
 		}
 	}
 
 	return nil
 }
 
-func updateVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volume.Volume, options map[string]string) error {
+// findAttachedDisk returns the slot of the VM that holds vol now. The error wraps
+// errVolumeMoved when the VM does not have vol.
+func findAttachedDisk(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volume.Volume) (attachedDisk, error) {
 	node, err := findVMNode(ctx, cl, id)
 	if err != nil {
-		return fmt.Errorf("failed to get vm config: %v", err)
+		return attachedDisk{}, fmt.Errorf("failed to find vm %d: %w", id, err)
 	}
 
 	cfg, err := toolsproxmox.GetVMCurrentConfig(ctx, cl, node, id)
 	if err != nil {
-		return fmt.Errorf("failed to get vm config: %v", err)
+		return attachedDisk{}, fmt.Errorf("failed to get vm config: %w", err)
 	}
 
-	lun, ok := toolsproxmox.VolumeLun(cfg, vol.Disk())
+	lun, ok := toolsproxmox.VolumeLun(cfg, vol.VolID())
 	if !ok {
-		return fmt.Errorf("volume is not attached to VM %d", id)
+		return attachedDisk{}, fmt.Errorf("%w: volume %s, vm %d", errVolumeMoved, vol.VolumeID(), id)
 	}
 
-	drive := driveOptions(cfg.SCSI[lun], options)
+	return attachedDisk{node, lun, cfg.SCSI[lun], cfg.Digest}, nil
+}
 
-	task, err := cl.Nodes(node).Qemu().AttachDrive(ctx, id, &qemu.AttachDriveOptions{
-		Drive:   deviceNamePrefix + strconv.Itoa(lun),
-		Options: drive,
+// setDrive writes one SCSI slot and waits until Proxmox has done it. It does not use the
+// library's AttachDrive, which cannot ask Proxmox to hold the reply.
+func setDrive(ctx context.Context, cl *proxmoxrest.Client, id int, disk attachedDisk) error {
+	task, err := cl.Nodes(disk.node).Qemu().UpdateConfigAsync(ctx, id, &qemu.Config{
+		SCSI:            map[int]qemu.Drive{disk.lun: disk.drive},
+		Digest:          disk.digest,
+		BackgroundDelay: toolsproxmox.ServerWait,
 	})
 	if err != nil {
-		return fmt.Errorf("unable to update disk: %v, drive=%+v", err, drive)
+		return err
 	}
 
-	if err := task.Wait(ctx, &tasks.WaitOptions{Timeout: 5 * time.Minute}); err != nil {
-		return fmt.Errorf("unable to update virtual machine disk: %w", err)
+	return toolsproxmox.WaitTask(ctx, task, 5*time.Minute)
+}
+
+func updateVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volume.Volume, options map[string]string) error {
+	disk, err := findAttachedDisk(ctx, cl, id, vol)
+	if err != nil {
+		return err
+	}
+
+	disk.drive = driveOptions(disk.drive, options)
+
+	if err := setDrive(ctx, cl, id, disk); err != nil {
+		return fmt.Errorf("unable to update disk: %w, drive=%+v", err, disk.drive)
+	}
+
+	return nil
+}
+
+// expandVolume grows the disk of an attached volume and waits until Proxmox has done it.
+func expandVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volume.Volume, sizeBytes int64) error {
+	disk, err := findAttachedDisk(ctx, cl, id, vol)
+	if err != nil {
+		return err
+	}
+
+	task, err := cl.Nodes(disk.node).Qemu().Resize(ctx, id, &qemu.ResizeOptions{
+		Disk:   deviceNamePrefix + strconv.Itoa(disk.lun),
+		Size:   fmt.Sprintf("%dM", sizeBytes/MiB),
+		Digest: disk.digest,
+	})
+	if err != nil {
+		return fmt.Errorf("unable to resize virtual machine disk: %w", err)
+	}
+
+	if err := toolsproxmox.WaitTask(ctx, task, 5*time.Minute); err != nil {
+		return fmt.Errorf("unable to resize virtual machine disk: %w", err)
 	}
 
 	return nil
 }
 
 func waitAttachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volume.Volume) error {
-	err := retry.Constant(TaskTimeout*time.Second, retry.WithUnits(TaskStatusCheckInterval*time.Second)).Retry(func() error {
+	err := retry.Constant(TaskTimeout*time.Second, retry.WithUnits(TaskStatusCheckInterval*time.Second)).RetryWithContext(ctx, func(ctx context.Context) error {
 		node, err := findVMNode(ctx, cl, id)
 		if err != nil {
 			return fmt.Errorf("failed to get vm config: %v", err)
@@ -796,7 +984,7 @@ func waitAttachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *
 			return fmt.Errorf("failed to get vm config: %v", err)
 		}
 
-		if _, ok := toolsproxmox.VolumeLun(cfg, vol.Disk()); ok {
+		if _, ok := toolsproxmox.VolumeLun(cfg, vol.VolID()); ok {
 			return nil
 		}
 
@@ -814,7 +1002,7 @@ func waitAttachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *
 }
 
 func waitDetachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volume.Volume) error {
-	err := retry.Constant(TaskTimeout*time.Second, retry.WithUnits(TaskStatusCheckInterval*time.Second)).Retry(func() error {
+	err := retry.Constant(TaskTimeout*time.Second, retry.WithUnits(TaskStatusCheckInterval*time.Second)).RetryWithContext(ctx, func(ctx context.Context) error {
 		node, err := findVMNode(ctx, cl, id)
 		if err != nil {
 			if errors.Is(err, errVirtualMachineNotFound) {
@@ -829,7 +1017,7 @@ func waitDetachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *
 			return fmt.Errorf("failed to get vm config: %v", err)
 		}
 
-		if !cfgs.Detached(vol.Disk()) {
+		if !cfgs.Detached(vol.VolID()) {
 			return retry.ExpectedError(fmt.Errorf("volume %s still attached to VM %d", vol.VolumeID(), id))
 		}
 
@@ -841,20 +1029,6 @@ func waitDetachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *
 		}
 
 		return err
-	}
-
-	return nil
-}
-
-// resizeVMDisk grows a guest's disk, waiting for the resize task to complete.
-func resizeVMDisk(ctx context.Context, cl *proxmoxrest.Client, node string, vmid int, disk, size string) error {
-	task, err := cl.Nodes(node).Qemu().Resize(ctx, vmid, &qemu.ResizeOptions{Disk: disk, Size: size})
-	if err != nil {
-		return fmt.Errorf("unable to resize virtual machine disk: %w", err)
-	}
-
-	if err := task.Wait(ctx, &tasks.WaitOptions{Timeout: 5 * time.Minute}); err != nil {
-		return fmt.Errorf("unable to resize virtual machine disk: %w", err)
 	}
 
 	return nil

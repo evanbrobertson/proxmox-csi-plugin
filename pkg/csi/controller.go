@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -81,7 +80,7 @@ type ControllerService struct {
 	vmID     int
 
 	storageCapacity *cache.Cache
-	vmLocks         *VMLocks
+	locks           *Locks
 	copyTasks       *copytask.Tracker
 }
 
@@ -127,8 +126,8 @@ func (d *ControllerService) ProxmoxPool() *pxpool.ProxmoxPool {
 
 // Init initializes the controller service
 func (d *ControllerService) Init() {
-	if d.vmLocks == nil {
-		d.vmLocks = NewVMLocks()
+	if d.locks == nil {
+		d.locks = NewLocks()
 	}
 
 	if d.storageCapacity == nil {
@@ -539,7 +538,7 @@ func (d *ControllerService) DeleteVolume(ctx context.Context, request *csi.Delet
 		return nil, status.Error(codes.Internal, fmt.Sprintf("failed to delete replication: %s, %v", vol.VolumeID(), err))
 	}
 
-	_, err = d.checkVolume(ctx, vol)
+	_, node, err := d.findVolume(ctx, vol)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
 			klog.V(3).InfoS("DeleteVolume: zone or volume not found", "volumeID", vol.VolumeID())
@@ -556,15 +555,6 @@ func (d *ControllerService) DeleteVolume(ctx context.Context, request *csi.Delet
 		klog.ErrorS(err, "DeleteVolume: failed to check volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
 
 		return nil, err
-	}
-
-	node := vol.Node()
-	if node == "" {
-		if node, err = getNodeForVolume(ctx, cl, vol); err != nil {
-			klog.ErrorS(err, "DeleteVolume: failed to get node for volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
-
-			return nil, status.Error(codes.Internal, fmt.Sprintf("failed to get node for volume: %s, %v", vol.VolumeID(), err))
-		}
 	}
 
 	// Note the copy recorded for the volume before deleting it, so that only
@@ -669,8 +659,37 @@ func (d *ControllerService) ControllerPublishVolume(ctx context.Context, request
 		return nil, err
 	}
 
-	d.vmLocks.Lock(n.GetNodeName())
-	defer d.vmLocks.Unlock(n.GetNodeName())
+	unlockVolume, err := d.locks.LockVolume(ctx, vol)
+	if err != nil {
+		return nil, err
+	}
+	defer unlockVolume()
+
+	// Kubernetes attaches a volume to its next node while the detach from the last one still
+	// fails, so this check is what keeps the volume from two VMs.
+	others, err := vmsWithVolume(ctx, cl, vol, id)
+	if err != nil {
+		klog.ErrorS(err, "ControllerPublishVolume: failed to check whether another vm has the volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
+
+		return nil, status.Error(codes.Unavailable, err.Error())
+	}
+
+	if len(others) > 0 {
+		attachedTo := make([]int, 0, len(others))
+		for _, vm := range others {
+			attachedTo = append(attachedTo, vm.id)
+		}
+
+		klog.InfoS("ControllerPublishVolume: volume is attached to another vm", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "vmID", id, "attachedTo", attachedTo)
+
+		return nil, status.Errorf(codes.FailedPrecondition, "volume %s is still attached to VM %v", vol.VolumeID(), attachedTo)
+	}
+
+	unlock, err := d.locks.LockVM(ctx, vol.Cluster(), id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
 	if params.Replicate {
 		err = migrateReplication(ctx, cl, id, vol, d.vmID)
@@ -692,7 +711,7 @@ func (d *ControllerService) ControllerPublishVolume(ctx context.Context, request
 	if mc.ObserveRequest(err) != nil {
 		klog.ErrorS(err, "ControllerPublishVolume: failed to attach volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "vmID", id)
 
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, status.Error(vmChangeCode(err), err.Error())
 	}
 
 	if size < params.ResizeSizeBytes {
@@ -700,11 +719,10 @@ func (d *ControllerService) ControllerPublishVolume(ctx context.Context, request
 
 		mc := metrics.NewMetricContext("expandVolume")
 
-		device := deviceNamePrefix + pvInfo["lun"]
-		if err = resizeVMDisk(ctx, cl, vol.Node(), id, device, fmt.Sprintf("%dM", params.ResizeSizeBytes/MiB)); mc.ObserveRequest(err) != nil {
+		if err = expandVolume(ctx, cl, id, vol, params.ResizeSizeBytes); mc.ObserveRequest(err) != nil {
 			klog.ErrorS(err, "ControllerPublishVolume: failed to resize vm disk", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "vmID", id)
 
-			return nil, status.Error(codes.Internal, err.Error())
+			return nil, status.Error(vmChangeCode(err), err.Error())
 		}
 
 		pvInfo[resizeRequired] = "true" // nolint: goconst
@@ -736,43 +754,44 @@ func (d *ControllerService) ControllerUnpublishVolume(ctx context.Context, reque
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
-	_, err = d.checkVolume(ctx, vol)
-	if err != nil {
-		if status.Code(err) == codes.NotFound {
-			klog.V(3).InfoS("ControllerUnpublishVolume: zone or volume not found", "volumeID", vol.VolumeID())
-
-			return &csi.ControllerUnpublishVolumeResponse{}, nil
-		}
-
-		klog.ErrorS(err, "ControllerUnpublishVolume: failed to check volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
-
-		return nil, err
-	}
-
+	// The config of the VM says whether the volume is attached. The storage is not asked: it can
+	// be unavailable, disabled or gone while the VM still has the disk.
 	id, err := n.GetVMID()
 	if err != nil || id == 0 {
 		klog.V(5).InfoS("ControllerUnpublishVolume: VM ID not found in NodeID, will lookup by node name", "nodeID", n.String())
 
 		id, _, err = d.getVMIDbyNode(ctx, n.GetNodeName())
 		if err != nil {
-			if k8serrors.IsNotFound(err) {
-				klog.V(3).InfoS("ControllerUnpublishVolume: VM not found for node, assuming volume is already unpublished", "nodeID", n.String())
+			if !k8serrors.IsNotFound(err) {
+				return nil, err
+			}
+
+			id, err = d.findVMOfRemovedNode(ctx, cl, vol, n.GetNodeName())
+			if err != nil {
+				klog.ErrorS(err, "ControllerUnpublishVolume: failed to find the vm of a removed node", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "nodeID", n.String())
+
+				return nil, err
+			}
+
+			if id == 0 {
+				klog.V(3).InfoS("ControllerUnpublishVolume: node is removed and none of its vms has the volume", "volumeID", vol.VolumeID(), "nodeID", n.String())
 
 				return &csi.ControllerUnpublishVolumeResponse{}, nil
 			}
-
-			return nil, err
 		}
 	}
 
-	d.vmLocks.Lock(n.GetNodeName())
-	defer d.vmLocks.Unlock(n.GetNodeName())
+	unlock, err := d.locks.LockVM(ctx, vol.Cluster(), id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
 	mc := metrics.NewMetricContext("detachVolume")
 	if err := detachVolume(ctx, cl, id, vol); mc.ObserveRequest(err) != nil {
 		klog.ErrorS(err, "ControllerUnpublishVolume: failed to detach volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "vmID", id)
 
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, status.Error(vmChangeCode(err), err.Error())
 	}
 
 	if err := waitDetachVolume(ctx, cl, id, vol); err != nil {
@@ -943,23 +962,14 @@ func (d *ControllerService) CreateSnapshot(ctx context.Context, request *csi.Cre
 		return nil, err
 	}
 
-	_, err = d.checkVolume(ctx, vol)
+	_, node, err := d.findVolume(ctx, vol)
 	if err != nil {
 		klog.ErrorS(err, "CreateSnapshot: failed to check volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
 
 		return nil, err
 	}
 
-	if vol.Node() == "" {
-		node, err := getNodeForVolume(ctx, cl, vol)
-		if err != nil {
-			klog.ErrorS(err, "CreateSnapshot: failed to get node for volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
-
-			return nil, status.Error(codes.Internal, fmt.Sprintf("failed to get node for volume: %s, %v", vol.VolumeID(), err))
-		}
-
-		vol.SetNode(node)
-	}
+	vol.SetNode(node)
 
 	snapshotID := vol.CopyVolume(fmt.Sprintf("vm-%d-%s", d.vmID, name))
 
@@ -1052,7 +1062,7 @@ func (d *ControllerService) DeleteSnapshot(ctx context.Context, request *csi.Del
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
-	_, err = d.checkVolume(ctx, vol)
+	_, node, err := d.findVolume(ctx, vol)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
 			klog.V(3).InfoS("DeleteSnapshot: zone or volume not found", "volumeID", vol.VolumeID())
@@ -1069,15 +1079,6 @@ func (d *ControllerService) DeleteSnapshot(ctx context.Context, request *csi.Del
 		klog.ErrorS(err, "DeleteSnapshot: failed to check volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
 
 		return nil, err
-	}
-
-	node := vol.Node()
-	if node == "" {
-		if node, err = getNodeForVolume(ctx, cl, vol); err != nil {
-			klog.ErrorS(err, "DeleteSnapshot: failed to get node for volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
-
-			return nil, status.Error(codes.Internal, fmt.Sprintf("failed to get node for volume: %s, %v", vol.VolumeID(), err))
-		}
 	}
 
 	// Note the copy recorded for the volume before deleting it, so that only
@@ -1146,7 +1147,7 @@ func (d *ControllerService) ControllerExpandVolume(ctx context.Context, request 
 
 	// FIXME: check current size and skip resize if not needed
 
-	id, lun, err := getVMByAttachedVolume(ctx, cl, vol)
+	id, err := getVMByAttachedVolume(ctx, cl, vol)
 	if err != nil || id == 0 {
 		if errors.Is(err, errVirtualMachineNotFound) {
 			klog.V(3).InfoS("ControllerExpandVolume: volume is not published, cannot resize unpublished volumeID", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
@@ -1159,13 +1160,17 @@ func (d *ControllerService) ControllerExpandVolume(ctx context.Context, request 
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
-	mc := metrics.NewMetricContext("expandVolume")
+	unlock, err := d.locks.LockVM(ctx, vol.Cluster(), id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
-	device := deviceNamePrefix + strconv.Itoa(lun)
-	if err = resizeVMDisk(ctx, cl, vol.Node(), id, device, fmt.Sprintf("%dM", volSizeBytes/MiB)); mc.ObserveRequest(err) != nil {
+	mc := metrics.NewMetricContext("expandVolume")
+	if err = expandVolume(ctx, cl, id, vol, volSizeBytes); mc.ObserveRequest(err) != nil {
 		klog.ErrorS(err, "ControllerExpandVolume: failed to resize vm disk", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "vmID", id)
 
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, status.Error(vmChangeCode(err), err.Error())
 	}
 
 	klog.V(3).InfoS("ControllerExpandVolume: volume expanded", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "vmID", id, "size", volSizeBytes)
@@ -1216,7 +1221,7 @@ func (d *ControllerService) ControllerModifyVolume(ctx context.Context, request 
 		return nil, err
 	}
 
-	id, _, err := getVMByAttachedVolume(ctx, cl, vol)
+	id, err := getVMByAttachedVolume(ctx, cl, vol)
 	if err != nil || id == 0 {
 		if errors.Is(err, errVirtualMachineNotFound) {
 			klog.V(3).InfoS("ControllerModifyVolume: volume is not published, cannot modify unpublished volumeID", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
@@ -1229,18 +1234,40 @@ func (d *ControllerService) ControllerModifyVolume(ctx context.Context, request 
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
+	unlock, err := d.locks.LockVM(ctx, vol.Cluster(), id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	klog.V(5).InfoS("ControllerModifyVolume: update volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "vmID", id, "parameters", params.ToCFG())
 
 	mc := metrics.NewMetricContext("updateVolume")
 	if err = updateVolume(ctx, cl, id, vol, params.ToCFG()); mc.ObserveRequest(err) != nil {
 		klog.ErrorS(err, "ControllerModifyVolume: failed to update volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "vmID", id)
 
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, status.Error(vmChangeCode(err), err.Error())
 	}
 
 	klog.V(3).InfoS("ControllerModifyVolume: volume modified", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "vmID", id)
 
 	return &csi.ControllerModifyVolumeResponse{}, nil
+}
+
+// vmChangeCode returns the status code for a change to an attached volume that failed.
+// Aborted tells the caller that the volume, its VM or the config of the VM changed during the
+// call, and that a retry can work.
+func vmChangeCode(err error) codes.Code {
+	if errors.Is(err, errVolumeMoved) || errors.Is(err, errVirtualMachineNotFound) || errors.Is(err, errConfigTaskRunning) ||
+		strings.Contains(err.Error(), configChanged) {
+		return codes.Aborted
+	}
+
+	if errors.Is(err, errNotSCSI) {
+		return codes.FailedPrecondition
+	}
+
+	return codes.Internal
 }
 
 func (d *ControllerService) getVMIDbyNode(ctx context.Context, nodeName string) (int, string, error) { // nolint:unparam
@@ -1273,6 +1300,52 @@ func (d *ControllerService) getVMIDbyNode(ctx context.Context, nodeName string) 
 	}
 
 	return id, "", nil
+}
+
+// findVMOfRemovedNode returns the VM that still has vol for a Kubernetes node whose object is
+// gone. It returns 0 when no VM has the volume or when only the VMs of other nodes do.
+func (d *ControllerService) findVMOfRemovedNode(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume, nodeName string) (int, error) {
+	vms, err := vmsWithVolume(ctx, cl, vol, 0)
+	if err != nil {
+		return 0, status.Error(codes.Unavailable, err.Error())
+	}
+
+	if len(vms) == 0 {
+		return 0, nil
+	}
+
+	for _, vm := range vms {
+		if vm.name == nodeName || strings.HasPrefix(vm.name, nodeName+".") {
+			return vm.id, nil
+		}
+	}
+
+	// The volume can be on its next node already. It must not be taken from there.
+	nodes, err := d.kclient.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return 0, status.Error(codes.Internal, err.Error())
+	}
+
+	for _, vm := range vms {
+		if !slices.ContainsFunc(nodes.Items, func(node corev1.Node) bool { return isVMOfNode(vm, vol.Region(), &node) }) {
+			return 0, status.Errorf(codes.FailedPrecondition,
+				"node %s is removed and volume %s is still attached to VM %d, which belongs to no known node: detach it from the VM", nodeName, vol.VolumeID(), vm.id)
+		}
+	}
+
+	return 0, nil
+}
+
+func isVMOfNode(vm attachedVM, region string, node *corev1.Node) bool {
+	if nodeRegion, _ := GetNodeTopology(node.Labels); nodeRegion != "" && nodeRegion != region {
+		return false
+	}
+
+	if id, err := ProxmoxVMIDbyNode(node); err == nil {
+		return id == vm.id
+	}
+
+	return strings.HasPrefix(vm.name, node.Name)
 }
 
 // getCurrentVolumeAttributesClassParameters returns the parameters of the current VolumeAttributesClass of the volume.
@@ -1317,65 +1390,117 @@ func (d *ControllerService) getCurrentVolumeAttributesClassParameters(ctx contex
 	return params, nil
 }
 
+// checkVolume returns the size of an existing volume.
 func (d *ControllerService) checkVolume(ctx context.Context, vol *volume.Volume) (int64, error) {
+	size, _, err := d.findVolume(ctx, vol)
+
+	return size, err
+}
+
+// findVolume returns the size of a volume and a node that has it. NotFound means that the
+// volume is gone, so every case where that is not known has another code.
+func (d *ControllerService) findVolume(ctx context.Context, vol *volume.Volume) (size int64, node string, err error) {
 	cl, err := d.pxpool.Get(vol.Cluster())
 	if err != nil {
-		return 0, status.Error(codes.Internal, err.Error())
+		return 0, "", status.Error(codes.Internal, err.Error())
 	}
+
+	st, err := getStorageState(ctx, cl, vol.Storage())
+	if err != nil {
+		return 0, "", status.Error(codes.Internal, err.Error())
+	}
+
+	anyNode := vol.Node() == ""
 
 	if vol.Zone() != "" {
 		nodes, err := cl.Cluster().Resources().List(ctx, cluster.ListFilter{Type: cluster.ResourceTypeNode})
 		if err != nil {
-			return 0, status.Error(codes.Internal, err.Error())
+			return 0, "", status.Error(codes.Internal, err.Error())
 		}
 
 		if !slices.ContainsFunc(nodes, func(rs cluster.Resource) bool { return rs.Node == vol.Zone() }) {
-			return 0, status.Errorf(codes.NotFound, "zone %s not found in cluster %s", vol.Zone(), vol.Cluster())
-		}
-	}
-
-	// Check shared storage volumes across all nodes in the cluster
-	if vol.Node() == "" {
-		probeVol, err := volume.NewVolumeFromVolumeID(vol.VolumeID())
-		if err != nil {
-			return 0, status.Error(codes.Internal, err.Error())
-		}
-
-		nodes, err := storageNodes(ctx, cl, probeVol.Storage())
-		if err != nil {
-			return 0, status.Error(codes.Internal, err.Error())
-		}
-
-		for _, n := range nodes {
-			probeVol.SetNode(n)
-
-			size, err := getVolumeSize(ctx, cl, probeVol)
-			if err != nil {
-				if err.Error() == ErrorNotFound {
-					continue
-				}
-
-				return 0, status.Error(codes.Internal, err.Error())
+			if !st.shared {
+				return 0, "", status.Errorf(codes.NotFound, "zone %s not found in cluster %s", vol.Zone(), vol.Cluster())
 			}
 
-			klog.V(5).InfoS("checkVolume: determined node for volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "node", n)
-
-			return size, nil
+			// An old ID of a shared volume names the node that created it. The volume
+			// outlives that node.
+			anyNode = true
 		}
-
-		return 0, status.Errorf(codes.NotFound, "volume %s not found in any node for storage %s", vol.VolumeID(), vol.Storage())
 	}
 
-	size, err := getVolumeSize(ctx, cl, vol)
+	if anyNode {
+		return findVolumeOnAnyNode(ctx, cl, vol, st)
+	}
+
+	size, err = lookupVolume(ctx, cl, vol)
 	if err != nil {
 		if err.Error() == ErrorNotFound {
-			return 0, status.Errorf(codes.NotFound, "volume %s not found", vol.VolumeID())
+			return 0, "", status.Errorf(codes.NotFound, "volume %s not found", vol.VolumeID())
 		}
 
-		return 0, status.Error(codes.Internal, err.Error())
+		if errors.Is(err, errStorageInactive) {
+			return 0, "", status.Error(codes.Unavailable, err.Error())
+		}
+
+		return 0, "", status.Error(codes.Internal, err.Error())
 	}
 
-	return size, nil
+	return size, vol.Node(), nil
+}
+
+func findVolumeOnAnyNode(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume, st storageState) (size int64, node string, err error) {
+	if !st.listed {
+		return 0, "", status.Errorf(codes.FailedPrecondition,
+			"storage %s is removed or disabled in cluster %s, or its permissions are missing: cannot tell whether volume %s exists", vol.Storage(), vol.Cluster(), vol.VolumeID())
+	}
+
+	// Proxmox reports a storage as "unknown" when its host stops sending statistics.
+	// Nothing was probed then, so this must not read as "the volume is gone": a delete
+	// would succeed without doing anything.
+	if len(st.available) == 0 {
+		return 0, "", status.Errorf(codes.Unavailable, "storage %s is not available on any node, cannot look up volume %s", vol.Storage(), vol.VolumeID())
+	}
+
+	probeVol, err := volume.NewVolumeFromVolumeID(vol.VolumeID())
+	if err != nil {
+		return 0, "", status.Error(codes.Internal, err.Error())
+	}
+
+	unseen := st.unseen
+	answered := false
+
+	for _, n := range st.available {
+		probeVol.SetNode(n)
+
+		size, err := lookupVolume(ctx, cl, probeVol)
+
+		switch {
+		case err == nil:
+		case err.Error() == ErrorNotFound:
+			answered = true
+
+			continue
+		case errors.Is(err, errStorageInactive):
+			unseen = append(unseen, n)
+
+			continue
+		default:
+			return 0, "", status.Error(codes.Internal, err.Error())
+		}
+
+		klog.V(5).InfoS("findVolume: determined node for volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "node", n)
+
+		return size, n, nil
+	}
+
+	// The same for one node: a replicated volume is only on some of them. For a shared storage
+	// the answer of one node is enough.
+	if len(unseen) > 0 && (!st.shared || !answered) {
+		return 0, "", status.Errorf(codes.Unavailable, "storage %s is not available on %s, cannot tell whether volume %s exists", vol.Storage(), strings.Join(unseen, ", "), vol.VolumeID())
+	}
+
+	return 0, "", status.Errorf(codes.NotFound, "volume %s not found in any node for storage %s", vol.VolumeID(), vol.Storage())
 }
 
 // copyGRPCError turns an error of a copytask.Tracker into a gRPC status:

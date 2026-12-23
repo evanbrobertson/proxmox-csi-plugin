@@ -148,3 +148,20 @@ This usually happens when the Linux kernel does not initialize the block device.
 Please check the kernel dmesg logs for related errors.
 
 Try changing the disk controller type from `virtio-scsi-single` to `virtio-scsi-pci` on proxmox VM side.
+
+## AttachVolume failed: FailedPrecondition desc = volume xxx is still attached to VM [xxx]
+
+Another VM still has the disk, so the plugin does not attach it a second time. Two VMs that write to one disk destroy its filesystem. Usually the detach from the other VM is still running or has failed, and the attach works after it is done.
+
+If it does not go away, look at the hardware of that VM in the Proxmox UI. A pending change counts too: it attaches the disk on the next reboot of the VM. If no pod on that VM uses the disk, detach it there.
+
+The check reads the config of every VM that the Proxmox token can see. It cannot see:
+
+* VMs on a Proxmox node that is offline. If the node only lost its network, the VM can still be running and writing to a shared disk. Proxmox HA fences such a node, which makes this safe. Without HA, make sure that the node is powered off before you force the detach, with the `node.kubernetes.io/out-of-service` taint or by deleting the `Node` or the `VolumeAttachment`.
+* VMs that the token has no `VM.Audit` permission for.
+
+If the config of a VM cannot be read, the attach fails with `Unavailable` and is retried, because the answer is not known.
+
+## Delete failed: FailedPrecondition desc = storage xxx is removed or disabled in cluster xxx
+
+The plugin cannot tell whether the disk still exists, so it does not report it as deleted. Enable the storage again and the delete goes on. If the storage is gone for good, remove the finalizer of the `PersistentVolume`.
