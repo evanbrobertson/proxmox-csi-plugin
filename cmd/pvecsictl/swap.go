@@ -26,7 +26,6 @@ import (
 	tools "github.com/sergelogvinov/proxmox-csi-plugin/pkg/tools/kubernetes"
 	"github.com/sergelogvinov/proxmox-csi-plugin/pkg/tools/kubernetes/rebind"
 
-	rbacv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	clientkubernetes "k8s.io/client-go/kubernetes"
 )
@@ -180,34 +179,10 @@ func (c *swapCmd) runSwap(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-// nolint: dupl,goconst
 func (c *swapCmd) swapValidate(cmd *cobra.Command, _ []string) error {
-	flags := cmd.Flags()
+	var err error
 
-	namespace, _ := flags.GetString("namespace") //nolint: errcheck
+	c.kclient, c.namespace, err = rebindClient(cmd)
 
-	kclientConfig, namespace, err := tools.BuildConfig(kubeconfig, namespace)
-	if err != nil {
-		return fmt.Errorf("failed to create kubernetes config: %v", err)
-	}
-
-	c.kclient, err = clientkubernetes.NewForConfig(kclientConfig)
-	if err != nil {
-		return fmt.Errorf("failed to create kubernetes client: %v", err)
-	}
-
-	c.namespace = namespace
-
-	accessCheck := []rbacv1.ResourceAttributes{
-		{Group: "", Namespace: c.namespace, Resource: "persistentvolumeclaims", Verb: "create"},
-		{Group: "", Namespace: c.namespace, Resource: "persistentvolumeclaims", Verb: "delete"},
-		{Group: "", Namespace: c.namespace, Resource: "persistentvolumeclaims", Verb: "update"},
-		{Group: "", Namespace: "", Resource: "persistentvolumes", Verb: "create"},
-		{Group: "", Namespace: "", Resource: "persistentvolumes", Verb: "delete"},
-		{Group: "", Namespace: "", Resource: "persistentvolumes", Verb: "patch"},
-		{Group: "", Namespace: c.namespace, Resource: "pods", Verb: "delete"},
-		{Group: "apps", Namespace: c.namespace, Resource: "statefulsets", Verb: "patch"},
-	}
-
-	return checkPermissions(context.TODO(), c.kclient, accessCheck)
+	return err
 }
