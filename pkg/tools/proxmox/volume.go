@@ -75,12 +75,12 @@ func WaitForVolumeDetach(ctx context.Context, client *proxmoxrest.Client, vmID i
 // for the deletion task to complete if Proxmox runs it as a background
 // task instead of completing it synchronously.
 func DeleteStorageVolume(ctx context.Context, client *proxmoxrest.Client, node, storageID, disk string) error {
-	task, err := client.Nodes(node).Storage().Content(storageID).Delete(ctx, disk, 0)
+	task, err := client.Nodes(node).Storage().Content(storageID).Delete(ctx, disk, ServerWait)
 	if err != nil {
 		return err
 	}
 
-	if err := task.Wait(ctx, nil); err != nil {
+	if err := WaitTask(ctx, task, 30*time.Second); err != nil {
 		if failed, ok := errors.AsType[*tasks.FailedError](err); ok {
 			return fmt.Errorf("exit status: %s", failed.ExitStatus)
 		}

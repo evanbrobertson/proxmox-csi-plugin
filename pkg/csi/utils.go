@@ -34,7 +34,7 @@ import (
 	"github.com/sergelogvinov/go-proxmox-rest/cluster/replication"
 	"github.com/sergelogvinov/go-proxmox-rest/nodes/qemu"
 	"github.com/sergelogvinov/go-proxmox-rest/nodes/storage"
-	"github.com/sergelogvinov/go-proxmox-rest/nodes/tasks"
+	"github.com/sergelogvinov/go-proxmox-rest/task"
 	"github.com/sergelogvinov/proxmox-csi-plugin/pkg/metrics"
 	toolsproxmox "github.com/sergelogvinov/proxmox-csi-plugin/pkg/tools/proxmox"
 	volume "github.com/sergelogvinov/proxmox-csi-plugin/pkg/utils/volume"
@@ -431,7 +431,7 @@ func prepareReplication(ctx context.Context, cl *proxmoxrest.Client, node string
 		return 0, err
 	}
 
-	if err := task.Wait(ctx, &tasks.WaitOptions{Timeout: 5 * time.Minute}); err != nil {
+	if err := toolsproxmox.WaitTask(ctx, task, 5*time.Minute); err != nil {
 		return 0, err
 	}
 
@@ -508,7 +508,7 @@ func migrateReplication(ctx context.Context, cl *proxmoxrest.Client, target int,
 		return fmt.Errorf("failed to migrate vm config: %v", err)
 	}
 
-	if err := task.Wait(ctx, &tasks.WaitOptions{Timeout: 5 * time.Minute}); err != nil {
+	if err := toolsproxmox.WaitTask(ctx, task, 5*time.Minute); err != nil {
 		return fmt.Errorf("unable to migrate virtual machine: %w", err)
 	}
 
@@ -528,7 +528,7 @@ func deleteVM(ctx context.Context, cl *proxmoxrest.Client, node string, vmid int
 			return fmt.Errorf("failed to stop vm %d: %v", vmid, err)
 		}
 
-		if err := task.Wait(ctx, &tasks.WaitOptions{Timeout: time.Minute}); err != nil {
+		if err := toolsproxmox.WaitTask(ctx, task, time.Minute); err != nil {
 			return fmt.Errorf("unable to stop vm %d: %w", vmid, err)
 		}
 	}
@@ -538,7 +538,7 @@ func deleteVM(ctx context.Context, cl *proxmoxrest.Client, node string, vmid int
 		return fmt.Errorf("cannot delete vm with id %d: %w", vmid, err)
 	}
 
-	if err := task.Wait(ctx, &tasks.WaitOptions{Timeout: time.Minute}); err != nil {
+	if err := toolsproxmox.WaitTask(ctx, task, time.Minute); err != nil {
 		return fmt.Errorf("unable to delete vm %d: %w", vmid, err)
 	}
 
@@ -656,15 +656,12 @@ func attachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volu
 			drive := cfgs.Current.SCSI[lun]
 			drive.WWN = "0x" + wwm
 
-			task, err := cl.Nodes(node).Qemu().AttachDrive(ctx, id, &qemu.AttachDriveOptions{
-				Drive:   deviceNamePrefix + strconv.Itoa(lun),
-				Options: drive,
-			})
+			task, err := setDrive(ctx, cl, node, id, lun, drive)
 			if err != nil {
 				return nil, fmt.Errorf("unable to set disk wwn: %v, drive=%+v", err, drive)
 			}
 
-			if err := task.Wait(ctx, &tasks.WaitOptions{Timeout: 5 * time.Minute}); err != nil {
+			if err := toolsproxmox.WaitTask(ctx, task, 5*time.Minute); err != nil {
 				return nil, fmt.Errorf("unable to update virtual machine disk: %w", err)
 			}
 		}
@@ -680,15 +677,12 @@ func attachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volu
 			drive.File = vol.Storage() + ":" + vol.Disk()
 			drive.WWN = "0x" + wwm
 
-			task, err := cl.Nodes(node).Qemu().AttachDrive(ctx, id, &qemu.AttachDriveOptions{
-				Drive:   deviceNamePrefix + strconv.Itoa(lun),
-				Options: drive,
-			})
+			task, err := setDrive(ctx, cl, node, id, lun, drive)
 			if err != nil {
 				return nil, fmt.Errorf("unable to attach disk: %v, drive=%+v", err, drive)
 			}
 
-			if err := task.Wait(ctx, &tasks.WaitOptions{Timeout: 5 * time.Minute}); err != nil {
+			if err := toolsproxmox.WaitTask(ctx, task, 5*time.Minute); err != nil {
 				return nil, fmt.Errorf("unable to attach virtual machine disk: %w", err)
 			}
 
@@ -766,6 +760,15 @@ func findAttachedLun(ctx context.Context, cl *proxmoxrest.Client, id int, vol *v
 	return node, lun, nil
 }
 
+// setDrive writes one SCSI slot. The returned task has already ended if that took less than
+// toolsproxmox.ServerWait.
+func setDrive(ctx context.Context, cl *proxmoxrest.Client, node string, id, lun int, drive qemu.Drive) (*task.Task, error) {
+	return cl.Nodes(node).Qemu().UpdateConfigAsync(ctx, id, &qemu.Config{
+		SCSI:            map[int]qemu.Drive{lun: drive},
+		BackgroundDelay: toolsproxmox.ServerWait,
+	})
+}
+
 func updateVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volume.Volume, options map[string]string) error {
 	node, err := findVMNode(ctx, cl, id)
 	if err != nil {
@@ -784,15 +787,12 @@ func updateVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volu
 
 	drive := driveOptions(cfg.SCSI[lun], options)
 
-	task, err := cl.Nodes(node).Qemu().AttachDrive(ctx, id, &qemu.AttachDriveOptions{
-		Drive:   deviceNamePrefix + strconv.Itoa(lun),
-		Options: drive,
-	})
+	task, err := setDrive(ctx, cl, node, id, lun, drive)
 	if err != nil {
 		return fmt.Errorf("unable to update disk: %v, drive=%+v", err, drive)
 	}
 
-	if err := task.Wait(ctx, &tasks.WaitOptions{Timeout: 5 * time.Minute}); err != nil {
+	if err := toolsproxmox.WaitTask(ctx, task, 5*time.Minute); err != nil {
 		return fmt.Errorf("unable to update virtual machine disk: %w", err)
 	}
 
@@ -868,7 +868,7 @@ func resizeVMDisk(ctx context.Context, cl *proxmoxrest.Client, node string, vmid
 		return fmt.Errorf("unable to resize virtual machine disk: %w", err)
 	}
 
-	if err := task.Wait(ctx, &tasks.WaitOptions{Timeout: 5 * time.Minute}); err != nil {
+	if err := toolsproxmox.WaitTask(ctx, task, 5*time.Minute); err != nil {
 		return fmt.Errorf("unable to resize virtual machine disk: %w", err)
 	}
 
