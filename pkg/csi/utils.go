@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/siderolabs/go-retry/retry"
@@ -53,6 +54,10 @@ const (
 
 	// guestTypeQemu restricts a cluster.ListFilter to QEMU guests, excluding LXC containers.
 	guestTypeQemu = "qemu"
+
+	// configReaders is how many VM configs one call reads at the same time. pveproxy has
+	// three workers by default, so more does not make it faster.
+	configReaders = 4
 )
 
 // errVirtualMachineNotFound indicates that no matching VM was found in the Proxmox
@@ -237,6 +242,77 @@ func getVMByAttachedVolume(ctx context.Context, cl *proxmoxrest.Client, vol *vol
 	}
 
 	return resources[0].VMID, nil
+}
+
+// otherVMsWithVolume returns the VMs besides vmID that have vol on a slot, running or not.
+// It asks every VM that could have it, so it reads the configs in parallel. An error means
+// that the answer is not known. VMs on a node that left the cluster cannot be asked and do
+// not count: one dead node would block every attach.
+func otherVMsWithVolume(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume, vmID int) ([]int, error) {
+	resources, err := cl.Cluster().Resources().List(ctx, pxcluster.ListFilter{})
+	if err != nil {
+		return nil, err
+	}
+
+	offline := map[string]bool{}
+
+	for _, rs := range resources {
+		if rs.Type == string(pxcluster.ResourceTypeNode) && rs.Status == "offline" {
+			offline[rs.Node] = true
+		}
+	}
+
+	resources = slices.DeleteFunc(resources, func(rs pxcluster.Resource) bool {
+		return rs.Type != guestTypeQemu || rs.VMID == vmID || offline[rs.Node] ||
+			vol.VMID() == strconv.Itoa(rs.VMID) || (vol.Node() != "" && vol.Node() != rs.Node)
+	})
+
+	var wg sync.WaitGroup
+
+	found := make([]bool, len(resources))
+	errs := make([]error, len(resources))
+	next := make(chan int)
+
+	for range configReaders {
+		wg.Go(func() {
+			for i := range next {
+				rs := resources[i]
+
+				cfg, err := toolsproxmox.GetVMCurrentConfig(ctx, cl, rs.Node, rs.VMID)
+				if err != nil {
+					errs[i] = fmt.Errorf("failed to get config of vm %d: %w", rs.VMID, err)
+
+					continue
+				}
+
+				for _, drive := range cfg.SCSI {
+					found[i] = found[i] || drive.File == vol.Storage()+":"+vol.Disk()
+				}
+			}
+		})
+	}
+
+	for i := range resources {
+		next <- i
+	}
+
+	close(next)
+
+	wg.Wait()
+
+	if err := errors.Join(errs...); err != nil {
+		return nil, err
+	}
+
+	var vms []int
+
+	for i, rs := range resources {
+		if found[i] {
+			vms = append(vms, rs.VMID)
+		}
+	}
+
+	return vms, nil
 }
 
 func getStorageContent(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume) (*storage.Volume, error) {

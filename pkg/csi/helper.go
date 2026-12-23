@@ -35,6 +35,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/sergelogvinov/proxmox-csi-plugin/pkg/utils/provider"
+	volume "github.com/sergelogvinov/proxmox-csi-plugin/pkg/utils/volume"
 
 	corev1 "k8s.io/api/core/v1"
 )
@@ -68,7 +69,17 @@ func NewVMLocks() *VMLocks {
 
 // Lock locks a VM. It gives up when ctx ends.
 func (v *VMLocks) Lock(ctx context.Context, region string, vmID int) (unlock func(), err error) {
-	actual, _ := v.locks.LoadOrStore(region+"/"+strconv.Itoa(vmID), make(chan struct{}, 1))
+	return v.lock(ctx, region+"/"+strconv.Itoa(vmID))
+}
+
+// LockVolume keeps two calls from attaching one volume to two VMs, for which each would hold
+// a different VM lock. A call that needs both takes this one first.
+func (v *VMLocks) LockVolume(ctx context.Context, vol *volume.Volume) (unlock func(), err error) {
+	return v.lock(ctx, "volume/"+vol.Cluster()+"/"+vol.Node()+"/"+vol.Storage()+"/"+vol.Disk())
+}
+
+func (v *VMLocks) lock(ctx context.Context, key string) (unlock func(), err error) {
+	actual, _ := v.locks.LoadOrStore(key, make(chan struct{}, 1))
 	held := actual.(chan struct{})
 
 	select {
