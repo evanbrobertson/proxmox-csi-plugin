@@ -1,0 +1,637 @@
+/*
+Copyright 2023 The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package sim
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	proto "github.com/container-storage-interface/spec/lib/go/csi"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/sergelogvinov/proxmox-csi-plugin/pkg/csi"
+
+	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+)
+
+// knownBug records a behavior that is wrong today. It passes while the bug
+// reproduces and fails once it does not, so a fix has to delete the entry.
+// SIM_STRICT=1 turns every entry into an ordinary failing test.
+func knownBug(t *testing.T, s *Sim, reproduced bool, what string) {
+	t.Helper()
+
+	switch {
+	case reproduced && os.Getenv("SIM_STRICT") == "1":
+		t.Errorf("%s\n%s", what, s.Trace())
+	case reproduced:
+		t.Logf("KNOWN BUG reproduced: %s", what)
+	default:
+		t.Errorf("no longer reproduces, make this an ordinary test: %s\n%s", what, s.Trace())
+	}
+}
+
+func must(t testing.TB, err error) {
+	t.Helper()
+
+	if err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+}
+
+const (
+	sanA = region + "//san/vm-9999-pvc-a"
+	sanB = region + "//san/vm-9999-pvc-b"
+)
+
+// sanCluster has volumes a and b on shared storage.
+func sanCluster() *World {
+	w := cluster()
+	w.Storages["san"].AddVol("", "vm-9999-pvc-a", gib)
+	w.Storages["san"].AddVol("", "vm-9999-pvc-b", gib)
+
+	return w
+}
+
+// classObjects are a volume's PersistentVolume and the VolumeAttributesClass it names.
+func classObjects(id string) []runtime.Object {
+	class := &storagev1.VolumeAttributesClass{DriverName: csi.DriverName, Parameters: map[string]string{"diskIOPS": "100"}}
+	class.Name = "limited"
+
+	pv := &corev1.PersistentVolume{}
+	pv.Name = strings.TrimPrefix(id[strings.LastIndex(id, "/")+1:], "vm-9999-")
+	pv.Spec.VolumeAttributesClassName = &class.Name
+	pv.Spec.CSI = &corev1.CSIPersistentVolumeSource{Driver: csi.DriverName, VolumeHandle: id}
+
+	return []runtime.Object{class, pv}
+}
+
+// A copy that outlives the sidecar timeout is still running when the retry comes.
+// The retry finds the volume, at full size, and reports it as finished.
+func TestPartialClone(t *testing.T) {
+	w := cluster()
+	w.CopyTime = 10 * time.Minute
+	w.Storages["local"].AddVol("pve-1", "vm-9999-pvc-src", gib)
+
+	req := createReq("pvc-clone", "local", "pve-1", gib)
+	req.VolumeContentSource = &proto.VolumeContentSource{Type: &proto.VolumeContentSource_Volume{
+		Volume: &proto.VolumeContentSource_VolumeSource{VolumeId: region + "/pve-1/local/vm-9999-pvc-src"},
+	}}
+
+	Run(t, 1, w, func(s *Sim) {
+		if _, err := s.Create(req); err == nil {
+			t.Fatal("setup: the first call should time out")
+		}
+
+		_, err := s.Create(req)
+		v := w.Vol("local", "pve-1", "vm-9999-pvc-clone")
+
+		if err == nil || !v.Partial {
+			t.Errorf("CreateVolume: %v while the copy still runs, want an error", err)
+		}
+	})
+}
+
+func TestPartialSnapshot(t *testing.T) {
+	w := cluster()
+	w.CopyTime = 10 * time.Minute
+	w.Storages["local"].AddVol("pve-1", "vm-9999-pvc-src", gib)
+
+	Run(t, 1, w, func(s *Sim) {
+		var snap *proto.Snapshot
+
+		take := func(ctx context.Context) error {
+			r, err := s.Svc.CreateSnapshot(ctx, &proto.CreateSnapshotRequest{SourceVolumeId: region + "/pve-1/local/vm-9999-pvc-src", Name: "snapshot-1"})
+			snap = r.GetSnapshot()
+
+			return err
+		}
+
+		if s.Do("snapshot", take) == nil {
+			t.Fatal("setup: the first call should time out")
+		}
+
+		err := s.Do("snapshot retry", take)
+		v := w.Vol("local", "pve-1", "vm-9999-snapshot-1")
+
+		if err == nil || !v.Partial {
+			t.Errorf("CreateSnapshot: %v, ready %v while the copy still runs, want an error", err, snap.GetReadyToUse())
+		}
+	})
+}
+
+// storageUnknown stops the statistics: a storage that pvestatd has not reported is "unknown",
+// not gone. A lookup that takes it for "not found" makes detach and delete succeed without
+// doing anything, and the volume can then be attached to a second VM.
+func storageUnknown(w *World) {
+	for _, n := range w.Nodes {
+		w.Storages["san"].NoStats[n] = true
+	}
+}
+
+func TestUnpublishWithoutStorageStats(t *testing.T) {
+	w := sanCluster()
+
+	Run(t, 1, w, func(s *Sim) {
+		_, err := s.Publish(sanA, "worker-1", nil)
+		must(t, err)
+		storageUnknown(w)
+
+		err = s.Unpublish(sanA, "worker-1")
+		if status.Code(err) != codes.Unavailable {
+			t.Errorf("unpublish with the storage status unknown: %v, want Unavailable", err)
+		}
+
+		clear(w.Storages["san"].NoStats)
+
+		if err := s.Unpublish(sanA, "worker-1"); err != nil || len(w.DiskSlots(101, "san:vm-9999-pvc-a")) != 0 {
+			t.Errorf("the retry has to detach the volume: %v", err)
+		}
+	})
+}
+
+func TestDeleteWithoutStorageStats(t *testing.T) {
+	w := sanCluster()
+
+	Run(t, 1, w, func(s *Sim) {
+		storageUnknown(w)
+
+		err := s.Do("delete", s.deleteFn(sanA))
+		if status.Code(err) != codes.Unavailable {
+			t.Errorf("delete with the storage status unknown: %v, want Unavailable", err)
+		}
+	})
+}
+
+// CSI: a volume published to another node must be refused with FAILED_PRECONDITION. This is
+// the only guard: Kubernetes starts the next attach while the last detach still fails.
+func TestPublishToSecondNode(t *testing.T) {
+	w := sanCluster()
+
+	Run(t, 1, w, func(s *Sim) {
+		_, err := s.Publish(sanA, "worker-1", nil)
+		must(t, err)
+
+		_, err = s.Publish(sanA, "worker-1", nil)
+		must(t, err) // the same node again is fine
+
+		_, err = s.Publish(sanA, "worker-2", nil)
+		if status.Code(err) != codes.FailedPrecondition || len(w.DiskSlots(102, "san:vm-9999-pvc-a")) != 0 {
+			t.Errorf("publish to a second VM: %v, want FailedPrecondition; it is on %v", err, w.DiskSlots(102, "san:vm-9999-pvc-a"))
+		}
+
+		must(t, s.Unpublish(sanA, "worker-1"))
+		_, err = s.Publish(sanA, "worker-2", nil)
+		must(t, err)
+	})
+}
+
+// Two calls for one volume hold two different VM locks.
+func TestPublishToTwoNodesAtOnce(t *testing.T) {
+	w := sanCluster()
+
+	Run(t, 1, w, func(s *Sim) {
+		one := s.Go("publish 1", s.publishFn(sanA, "worker-1", nil, nil))
+		s.StopBefore(one, "POST", "/config")
+
+		two := s.Go("publish 2", s.publishFn(sanA, "worker-2", nil, nil))
+		for range 100 { // as far as it gets while the first call waits
+			if slices.ContainsFunc(s.pending(), func(c *call) bool { return c.op == two }) {
+				s.step(func(c *call) bool { return c.op == two })
+			} else {
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+
+		s.Finish(one)
+		s.Finish(two)
+
+		on1, on2 := w.DiskSlots(101, "san:vm-9999-pvc-a"), w.DiskSlots(102, "san:vm-9999-pvc-a")
+		if one.Err != nil || status.Code(two.Err) != codes.FailedPrecondition || len(on1) != 1 || len(on2) != 0 {
+			t.Errorf("publish: %v; %v, want FailedPrecondition; the volume is on %v of VM 101 and %v of VM 102", one.Err, two.Err, on1, on2)
+		}
+	})
+}
+
+// A config that cannot be read may hold the volume.
+func TestPublishNeedsEveryConfig(t *testing.T) {
+	w := sanCluster()
+
+	Run(t, 1, w, func(s *Sim) {
+		op := s.Go("publish", s.publishFn(sanA, "worker-1", nil, nil))
+		s.StopBefore(op, "GET", "/qemu/102/config")
+		delete(w.VMs, 102)
+		s.Finish(op)
+
+		if status.Code(op.Err) != codes.Unavailable || len(w.DiskSlots(101, "san:vm-9999-pvc-a")) != 0 {
+			t.Errorf("publish: %v, want Unavailable", op.Err)
+		}
+	})
+}
+
+// What must not stop an attach: a node that is gone, and a disk with a similar name.
+func TestPublishIgnoresOthers(t *testing.T) {
+	w := sanCluster()
+	w.Storages["san"].AddVol("", "vm-9999-pvc-a-2", gib)
+	w.VMs[102].Current["scsi1"] = "san:vm-9999-pvc-a-2,size=1G"
+	w.VMs[102].Current["scsi2"] = "local:vm-9999-pvc-a,size=1G"
+	w.Offline = map[string]bool{w.VMs[103].Node: true}
+	w.VMs[103].Current["scsi1"] = "san:vm-9999-pvc-b,size=1G"
+
+	Run(t, 1, w, func(s *Sim) {
+		_, err := s.Publish(sanA, "worker-1", nil)
+		must(t, err)
+	})
+}
+
+// Expand resolves volume -> slot, then resizes the slot, without the VM lock. A detach
+// and an attach in between put another volume into that slot.
+// overtake tries to run detach and then attach to their ends while op waits in the middle of
+// its work, then lets op finish. A lock that covers op makes them wait for it instead.
+func (s *Sim) overtake(op *Op, detachFn, attachFn func(context.Context) error) {
+	s.T.Helper()
+
+	for i, fn := range []func(context.Context) error{detachFn, attachFn} {
+		next := s.Go([]string{"detach", "attach"}[i], fn)
+
+		for end := time.Now().Add(10 * time.Second); !s.ended(next) && time.Now().Before(end); synctest.Wait() {
+			if slices.ContainsFunc(s.pending(), func(c *call) bool { return c.op == next }) {
+				s.step(func(c *call) bool { return c.op == next })
+			} else {
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
+
+		if !s.ended(next) {
+			s.Finish(op)
+			s.Finish(next)
+		}
+
+		must(s.T, next.Err)
+	}
+
+	s.Finish(op)
+}
+
+func TestExpandHoldsSlot(t *testing.T) {
+	w := sanCluster()
+
+	Run(t, 1, w, func(s *Sim) {
+		_, err := s.Publish(sanA, "worker-1", nil)
+		must(t, err)
+
+		expand := s.Go("expand a", s.expandFn(sanA, 5*gib))
+		s.StopBefore(expand, "PUT", "/resize")
+		s.overtake(expand, s.unpublishFn(sanA, "worker-1"), s.publishFn(sanB, "worker-1", nil, nil))
+
+		a, b := w.Vol("san", "", "vm-9999-pvc-a").Size, w.Vol("san", "", "vm-9999-pvc-b").Size
+		if expand.Err != nil || a != 5*gib || b != gib {
+			t.Errorf("expand: %v, a is %d and b is %d bytes", expand.Err, a, b)
+		}
+	})
+}
+
+// The volume leaves before the call has the lock: nothing may be resized.
+func TestExpandAfterMove(t *testing.T) {
+	w := sanCluster()
+
+	Run(t, 1, w, func(s *Sim) {
+		_, err := s.Publish(sanA, "worker-1", nil)
+		must(t, err)
+
+		expand := s.Go("expand a", s.expandFn(sanA, 5*gib))
+		s.StopBefore(expand, "GET", "/qemu/103/config") // the lookup has read VM 101 already
+
+		must(t, s.Unpublish(sanA, "worker-1"))
+		_, err = s.Publish(sanB, "worker-1", nil)
+		must(t, err)
+		s.Finish(expand)
+
+		a, b := w.Vol("san", "", "vm-9999-pvc-a").Size, w.Vol("san", "", "vm-9999-pvc-b").Size
+		if status.Code(expand.Err) != codes.Aborted || a != gib || b != gib {
+			t.Errorf("expand: %v, want Aborted; a is %d and b is %d bytes", expand.Err, a, b)
+		}
+	})
+}
+
+// Modify writes the drive back into the slot it read earlier, also without the lock.
+func TestModifyHoldsSlot(t *testing.T) {
+	w := sanCluster()
+
+	Run(t, 1, w, func(s *Sim) {
+		_, err := s.Publish(sanA, "worker-1", nil)
+		must(t, err)
+
+		modify := s.Go("modify a", s.modifyFn(sanA, map[string]string{"diskIOPS": "100"}))
+		s.StopBefore(modify, "POST", "/config")
+		s.overtake(modify, s.unpublishFn(sanA, "worker-1"), s.publishFn(sanB, "worker-1", nil, nil))
+
+		a, b := w.DiskSlots(101, "san:vm-9999-pvc-a"), w.DiskSlots(101, "san:vm-9999-pvc-b")
+		if modify.Err != nil || len(a) != 0 || len(b) != 1 {
+			t.Errorf("modify: %v; the detached volume is on %v and the live one on %v", modify.Err, a, b)
+		}
+	})
+}
+
+// The same write, after the volume moved: one volume, two VMs. Two kernels that mount one
+// ext4 or xfs filesystem corrupt it.
+func TestModifyDoubleAttach(t *testing.T) {
+	w := sanCluster()
+
+	Run(t, 1, w, func(s *Sim) {
+		_, err := s.Publish(sanA, "worker-1", nil)
+		must(t, err)
+
+		modify := s.Go("modify a", s.modifyFn(sanA, map[string]string{"diskIOPS": "100"}))
+		s.StopBefore(modify, "POST", "/config")
+		s.overtake(modify, s.unpublishFn(sanA, "worker-1"), s.publishFn(sanA, "worker-2", nil, nil))
+
+		one, two := w.DiskSlots(101, "san:vm-9999-pvc-a"), w.DiskSlots(102, "san:vm-9999-pvc-a")
+		if modify.Err != nil || len(one) != 0 || len(two) != 1 {
+			t.Errorf("modify: %v; the volume is on %v of VM 101 and %v of VM 102", modify.Err, one, two)
+		}
+	})
+}
+
+// Disks are matched by substring, and the storage is ignored.
+func TestKnownPublishMatchesNamePrefix(t *testing.T) {
+	w := cluster()
+	w.Storages["san"].AddVol("", "vm-9999-data", gib)
+	w.Storages["san"].AddVol("", "vm-9999-data-2", gib)
+
+	Run(t, 1, w, func(s *Sim) {
+		_, err := s.Publish(region+"//san/vm-9999-data-2", "worker-1", nil)
+		must(t, err)
+
+		pc, err := s.Publish(region+"//san/vm-9999-data", "worker-1", nil)
+		knownBug(t, s, err == nil && w.Slot(101, "scsi"+pc["lun"]) == "san:vm-9999-data-2", "publishing data returned the device of data-2")
+	})
+}
+
+// The lookup ranges over a map, so with two matching disks the answer changes from call to call.
+func TestKnownLookupIsRandom(t *testing.T) {
+	w := cluster()
+	w.Storages["san"].AddVol("", "vm-9999-data", gib)
+	w.Storages["san"].AddVol("", "vm-9999-data-2", gib)
+	w.VMs[101].Current["scsi1"] = "san:vm-9999-data,wwn=0x5000000000000001"
+	w.VMs[101].Current["scsi2"] = "san:vm-9999-data-2,wwn=0x5000000000000002"
+
+	Run(t, 1, w, func(s *Sim) {
+		luns := map[string]int{}
+
+		for range 100 {
+			pc, err := s.Publish(region+"//san/vm-9999-data", "worker-1", nil)
+			must(t, err)
+
+			luns[pc["lun"]]++
+		}
+
+		knownBug(t, s, len(luns) == 2, fmt.Sprintf("100 identical calls for one attached volume returned these slots: %v", luns))
+	})
+}
+
+func TestKnownUnpublishMatchesOtherStorage(t *testing.T) {
+	w := sanCluster()
+	w.AddStorage("san2", "lvm", true).AddVol("", "vm-9999-pvc-a", gib)
+
+	Run(t, 1, w, func(s *Sim) {
+		_, err := s.Publish(sanA, "worker-1", nil)
+		must(t, err)
+
+		err = s.Unpublish(region+"//san2/vm-9999-pvc-a", "worker-1")
+		knownBug(t, s, err == nil && len(w.DiskSlots(101, "san:vm-9999-pvc-a")) == 0, "unpublishing san2's volume detached san's volume of the same name")
+	})
+}
+
+// With a volume on two VMs, the VM and the slot have to come from the same match.
+func TestExpandWithTwoMatches(t *testing.T) {
+	w := sanCluster()
+	w.VMs[101].Current["scsi1"] = "san:vm-9999-pvc-a"
+	w.VMs[101].Current["scsi2"] = "san:vm-9999-pvc-b"
+	w.VMs[102].Current["scsi2"] = "san:vm-9999-pvc-a"
+
+	Run(t, 1, w, func(s *Sim) {
+		err := s.Do("expand a", s.expandFn(sanA, 5*gib))
+		if a, b := w.Vol("san", "", "vm-9999-pvc-a").Size, w.Vol("san", "", "vm-9999-pvc-b").Size; err != nil || a != 5*gib || b != gib {
+			t.Errorf("expand: %v, a is %d and b is %d bytes", err, a, b)
+		}
+	})
+}
+
+// A clone larger than its source is grown at publish. Only the publish that does the
+// resize tells the node to grow the filesystem.
+func TestKnownResizeFlagLost(t *testing.T) {
+	w := cluster()
+	w.Storages["local"].AddVol("pve-1", "vm-9999-pvc-a", gib)
+
+	Run(t, 1, w, func(s *Sim) {
+		vc := map[string]string{"resizeRequired": "1", "resizeSizeBytes": "5368709120"}
+		id := region + "/pve-1/local/vm-9999-pvc-a"
+
+		op := s.Go("publish", s.publishFn(id, "worker-1", vc, nil))
+		for !strings.HasSuffix(s.lastServed(), "/resize -> 200") {
+			s.Step()
+		}
+
+		op.cancel() // the controller restarts, or the sidecar times out
+		s.Finish(op)
+
+		pc, err := s.Publish(id, "worker-1", vc)
+		knownBug(t, s, err == nil && pc["resizeRequired"] == "" && w.Vol("local", "pve-1", "vm-9999-pvc-a").Size == 5*gib,
+			"the retry no longer asks for a filesystem resize: the claim says 5Gi, the filesystem stays 1Gi")
+	})
+}
+
+func TestKnownReplicatedCloneResize(t *testing.T) {
+	w := cluster()
+	w.AddStorage("zfs", "zfspool", false).AddVol("pve-1", "vm-9999-pvc-src", gib)
+
+	Run(t, 1, w, func(s *Sim) {
+		req := createReq("pvc-rep", "zfs", "pve-1", 5*gib)
+		req.Parameters["replicate"] = "true"
+		req.Parameters["replicateZones"] = "pve-1,pve-2"
+		req.VolumeContentSource = &proto.VolumeContentSource{Type: &proto.VolumeContentSource_Volume{
+			Volume: &proto.VolumeContentSource_VolumeSource{VolumeId: region + "/pve-1/zfs/vm-9999-pvc-src"},
+		}}
+
+		vol, err := s.Create(req)
+		must(t, err)
+
+		_, err = s.Publish(vol.GetVolumeId(), "worker-1", vol.GetVolumeContext())
+		knownBug(t, s, err != nil && strings.Contains(s.Trace(), "/nodes//qemu/"), "publishing a larger replicated clone calls /nodes//qemu and never succeeds")
+	})
+}
+
+// A CreateVolume whose reply was lost must succeed when repeated.
+func TestKnownReplicationNotIdempotent(t *testing.T) {
+	w := cluster()
+	w.AddStorage("zfs", "zfspool", false)
+
+	Run(t, 1, w, func(s *Sim) {
+		req := createReq("pvc-rep", "zfs", "pve-1", gib)
+		req.Parameters["replicate"] = "true"
+		req.Parameters["replicateZones"] = "pve-1,pve-2"
+
+		_, err := s.Create(req)
+		must(t, err)
+
+		_, err = s.Create(req)
+		knownBug(t, s, err != nil && strings.Contains(err.Error(), "already exists"), "repeating CreateVolume fails: the replication job already exists")
+	})
+}
+
+func TestAttributesClassAtAttach(t *testing.T) {
+	w := cluster()
+	w.Kube = classObjects(sanA)
+
+	Run(t, 1, w, func(s *Sim) {
+		req := createReq("pvc-a", "san", "", gib)
+		req.MutableParameters = map[string]string{"diskIOPS": "100"}
+
+		vol, err := s.Create(req)
+		must(t, err)
+		pc, err := s.Publish(vol.GetVolumeId(), "worker-1", vol.GetVolumeContext())
+		must(t, err)
+
+		if drive := w.Drive(101, "scsi"+pc["lun"]); !strings.Contains(drive, "iops_rd=100") {
+			t.Errorf("the VolumeAttributesClass limit is missing after the attach: %s", drive)
+		}
+	})
+}
+
+func TestModifySurvivesReattach(t *testing.T) {
+	w := sanCluster()
+	w.Kube = classObjects(sanA)
+
+	Run(t, 1, w, func(s *Sim) {
+		_, err := s.Publish(sanA, "worker-1", nil)
+		must(t, err)
+		must(t, s.Do("modify", s.modifyFn(sanA, map[string]string{"diskIOPS": "100"})))
+
+		if !strings.Contains(w.Drive(101, "scsi1"), "iops_rd=100") {
+			t.Fatal("setup: the limit was not applied")
+		}
+
+		must(t, s.Unpublish(sanA, "worker-1"))
+		pc, err := s.Publish(sanA, "worker-2", nil)
+		must(t, err)
+
+		if drive := w.Drive(102, "scsi"+pc["lun"]); !strings.Contains(drive, "iops_rd=100") {
+			t.Errorf("the modified limit is gone after the pod moved: %s", drive)
+		}
+	})
+}
+
+// Proxmox counts "WARNINGS: n" as success, for short tasks and for those that outlive the held reply.
+func TestTaskWarningIsSuccess(t *testing.T) {
+	for _, took := range []time.Duration{300 * time.Millisecond, 8 * time.Second, 40 * time.Second} {
+		w := sanCluster()
+		w.Warnings, w.ConfigTime = true, took
+
+		Run(t, 1, w, func(s *Sim) {
+			start := time.Now()
+
+			if _, err := s.Publish(sanA, "worker-1", nil); err != nil {
+				t.Errorf("an attach that ended with warnings after %s: %v", took, err)
+			}
+
+			if over := time.Since(start) - took; over > 5*time.Second {
+				t.Errorf("an attach of %s was noticed %s late", took, over)
+			}
+		})
+	}
+}
+
+func TestKnownCreateIgnoresLimitAndSize(t *testing.T) {
+	w := sanCluster()
+
+	Run(t, 1, w, func(s *Sim) {
+		req := createReq("pvc-new", "san", "", gib)
+		req.CapacityRange.RequiredBytes = 600 << 20
+		req.CapacityRange.LimitBytes = 700 << 20
+
+		_, err := s.Create(req)
+		over := w.Vol("san", "", "vm-9999-pvc-new").Size
+		knownBug(t, s, status.Code(err) != codes.OutOfRange && over > req.CapacityRange.LimitBytes, "CreateVolume allocated more than limit_bytes")
+
+		vol, err := s.Create(createReq("pvc-a", "san", "", 9*gib))
+		knownBug(t, s, err == nil && vol.GetCapacityBytes() == 9*gib && w.Vol("san", "", "vm-9999-pvc-a").Size == gib,
+			"CreateVolume reported 9Gi for an existing 1Gi volume")
+	})
+}
+
+// NodeGetInfo accepts a limit of 30 volumes; the controller only uses scsi1 to scsi29.
+func TestKnownSlotLimit(t *testing.T) {
+	w := cluster()
+
+	for i := range 30 {
+		w.Storages["san"].AddVol("", "vm-9999-pvc-"+string(rune('A'+i)), gib)
+	}
+
+	Run(t, 1, w, func(s *Sim) {
+		var err error
+		for i := range 30 {
+			if err != nil {
+				t.Fatalf("volume %d: %v", i, err)
+			}
+
+			_, err = s.Publish(region+"//san/vm-9999-pvc-"+string(rune('A'+i)), "worker-1", nil)
+		}
+
+		knownBug(t, s, err != nil && strings.Contains(err.Error(), "no free lun"), "the 30th volume of an advertised 30 has no slot")
+	})
+}
+
+// The attach and detach waits sleep without the call's context, inside the VM lock.
+func TestCanceledDetachReleasesLock(t *testing.T) {
+	w := sanCluster()
+
+	Run(t, 1, w, func(s *Sim) {
+		_, err := s.Publish(sanA, "worker-1", nil)
+		must(t, err)
+
+		op := s.Go("detach", s.unpublishFn(sanA, "worker-1"))
+		s.StopBefore(op, "PUT", "/unlink")
+		s.Step()
+
+		// Another disk change puts the volume back while the detach waits, so the wait has to poll again.
+		w.VMs[101].Current["scsi1"] = "san:vm-9999-pvc-a"
+
+		for len(s.pending()) > 0 {
+			s.Step()
+		}
+
+		op.cancel()
+
+		canceled := time.Now()
+
+		s.Finish(op)
+
+		held := op.End.Sub(canceled)
+		if held > 0 {
+			t.Errorf("a canceled detach held the VM lock for another %s", held)
+		}
+	})
+}
