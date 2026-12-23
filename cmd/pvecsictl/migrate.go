@@ -26,7 +26,6 @@ import (
 	cobra "github.com/spf13/cobra"
 
 	pxpool "github.com/sergelogvinov/go-proxmox-pool"
-	csiconfig "github.com/sergelogvinov/proxmox-csi-plugin/pkg/config"
 	"github.com/sergelogvinov/proxmox-csi-plugin/pkg/csi"
 	tools "github.com/sergelogvinov/proxmox-csi-plugin/pkg/tools/kubernetes"
 	"github.com/sergelogvinov/proxmox-csi-plugin/pkg/tools/kubernetes/rebind"
@@ -395,55 +394,24 @@ func nodeAffinity(region, node string) *corev1.VolumeNodeAffinity {
 	}
 }
 
-// nolint: dupl,goconst
+// nolint: goconst
 func (c *migrateCmd) migrationValidate(cmd *cobra.Command, _ []string) error {
 	flags := cmd.Flags()
 
-	cfg, err := csiconfig.ReadCloudConfigFromFile(cloudconfig)
-	if err != nil {
-		return fmt.Errorf("failed to read config: %v", err)
-	}
+	var err error
 
-	for _, c := range cfg.Clusters {
-		if c.Username == "" || c.Password == "" {
-			return fmt.Errorf("this command requires Proxmox root account, please provide username and password in config file (cluster=%s)", c.Region)
-		}
-	}
-
-	c.pclient, err = pxpool.NewProxmoxPool(cfg.Clusters)
-	if err != nil {
-		return fmt.Errorf("failed to create Proxmox cluster client: %v", err)
-	}
-
-	if err = checkClusters(context.TODO(), c.pclient); err != nil {
-		return fmt.Errorf("failed to initialize Proxmox clusters: %v", err)
+	if c.pclient, err = newProxmoxPool(context.TODO()); err != nil {
+		return err
 	}
 
 	namespace, _ := flags.GetString("namespace") //nolint: errcheck
 
-	kclientConfig, namespace, err := tools.BuildConfig(kubeconfig, namespace)
-	if err != nil {
-		return fmt.Errorf("failed to create kubernetes config: %v", err)
+	if c.kclient, c.namespace, err = newKubeClient(namespace); err != nil {
+		return err
 	}
 
-	c.kclient, err = clientkubernetes.NewForConfig(kclientConfig)
-	if err != nil {
-		return fmt.Errorf("failed to create kubernetes client: %v", err)
-	}
-
-	c.namespace = namespace
-
-	accessCheck := []rbacv1.ResourceAttributes{
-		{Group: "", Namespace: c.namespace, Resource: "persistentvolumeclaims", Verb: "create"},
-		{Group: "", Namespace: c.namespace, Resource: "persistentvolumeclaims", Verb: "delete"},
-		{Group: "", Namespace: c.namespace, Resource: "persistentvolumeclaims", Verb: "update"},
-		{Group: "", Namespace: "", Resource: "persistentvolumes", Verb: "create"},
-		{Group: "", Namespace: "", Resource: "persistentvolumes", Verb: "delete"},
-		{Group: "", Namespace: "", Resource: "persistentvolumes", Verb: "patch"},
-		{Group: "", Namespace: c.namespace, Resource: "pods", Verb: "delete"},
-		{Group: "", Namespace: "", Resource: "nodes", Verb: "get"},
-		{Group: "apps", Namespace: "", Resource: "statefulsets", Verb: "patch"},
-	}
+	accessCheck := append(rebindAccess(c.namespace, ""),
+		rbacv1.ResourceAttributes{Group: "", Namespace: "", Resource: "nodes", Verb: "get"})
 
 	return checkPermissions(context.TODO(), c.kclient, accessCheck)
 }

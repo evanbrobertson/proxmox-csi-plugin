@@ -26,9 +26,7 @@ import (
 
 	pxpool "github.com/sergelogvinov/go-proxmox-pool"
 	"github.com/sergelogvinov/go-proxmox-rest/cluster"
-	csiconfig "github.com/sergelogvinov/proxmox-csi-plugin/pkg/config"
 	"github.com/sergelogvinov/proxmox-csi-plugin/pkg/csi"
-	tools "github.com/sergelogvinov/proxmox-csi-plugin/pkg/tools/kubernetes"
 	toolsproxmox "github.com/sergelogvinov/proxmox-csi-plugin/pkg/tools/proxmox"
 	volume "github.com/sergelogvinov/proxmox-csi-plugin/pkg/utils/volume"
 
@@ -197,36 +195,16 @@ func (c *cleanCmd) runClean(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-// nolint: dupl,goconst
+// nolint: goconst
 func (c *cleanCmd) cleanValidate(_ *cobra.Command, _ []string) error {
-	cfg, err := csiconfig.ReadCloudConfigFromFile(cloudconfig)
-	if err != nil {
-		return fmt.Errorf("failed to read config: %v", err)
+	var err error
+
+	if c.pclient, err = newProxmoxPool(context.TODO()); err != nil {
+		return err
 	}
 
-	for _, c := range cfg.Clusters {
-		if c.Username == "" || c.Password == "" {
-			return fmt.Errorf("this command requires Proxmox root account, please provide username and password in config file (cluster=%s)", c.Region)
-		}
-	}
-
-	c.pclient, err = pxpool.NewProxmoxPool(cfg.Clusters)
-	if err != nil {
-		return fmt.Errorf("failed to create Proxmox cluster client: %v", err)
-	}
-
-	if err = checkClusters(context.TODO(), c.pclient); err != nil {
-		return fmt.Errorf("failed to initialize Proxmox clusters: %v", err)
-	}
-
-	kclientConfig, _, err := tools.BuildConfig(kubeconfig, "kube-default")
-	if err != nil {
-		return fmt.Errorf("failed to create kubernetes config: %v", err)
-	}
-
-	c.kclient, err = clientkubernetes.NewForConfig(kclientConfig)
-	if err != nil {
-		return fmt.Errorf("failed to create kubernetes client: %v", err)
+	if c.kclient, _, err = newKubeClient("kube-default"); err != nil {
+		return err
 	}
 
 	accessCheck := []rbacv1.ResourceAttributes{

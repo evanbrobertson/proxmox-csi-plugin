@@ -27,7 +27,10 @@ import (
 	"strings"
 	"time"
 
+	cobra "github.com/spf13/cobra"
+
 	pxpool "github.com/sergelogvinov/go-proxmox-pool"
+	csiconfig "github.com/sergelogvinov/proxmox-csi-plugin/pkg/config"
 	"github.com/sergelogvinov/proxmox-csi-plugin/pkg/csi"
 	tools "github.com/sergelogvinov/proxmox-csi-plugin/pkg/tools/kubernetes"
 	"github.com/sergelogvinov/proxmox-csi-plugin/pkg/tools/kubernetes/rebind"
@@ -279,6 +282,80 @@ func checkClusters(ctx context.Context, pool *pxpool.ProxmoxPool) error {
 	}
 
 	return nil
+}
+
+// newProxmoxPool returns the clusters of the cloud config, which has to name the root account.
+func newProxmoxPool(ctx context.Context) (*pxpool.ProxmoxPool, error) {
+	cfg, err := csiconfig.ReadCloudConfigFromFile(cloudconfig)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read config: %v", err)
+	}
+
+	for _, c := range cfg.Clusters {
+		if c.Username == "" || c.Password == "" {
+			return nil, fmt.Errorf("this command requires Proxmox root account, please provide username and password in config file (cluster=%s)", c.Region)
+		}
+	}
+
+	pool, err := pxpool.NewProxmoxPool(cfg.Clusters)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create Proxmox cluster client: %v", err)
+	}
+
+	if err = checkClusters(ctx, pool); err != nil {
+		return nil, fmt.Errorf("failed to initialize Proxmox clusters: %v", err)
+	}
+
+	return pool, nil
+}
+
+// newKubeClient returns a client and the namespace to use, which is the one of the
+// kubeconfig when namespace is empty.
+func newKubeClient(namespace string) (*clientkubernetes.Clientset, string, error) {
+	kclientConfig, namespace, err := tools.BuildConfig(kubeconfig, namespace)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to create kubernetes config: %v", err)
+	}
+
+	kclient, err := clientkubernetes.NewForConfig(kclientConfig)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to create kubernetes client: %v", err)
+	}
+
+	return kclient, namespace, nil
+}
+
+// rebindClient returns the client and the namespace for a command that binds claims to other
+// volumes, once it has checked the permissions this needs.
+func rebindClient(cmd *cobra.Command) (*clientkubernetes.Clientset, string, error) {
+	namespace, err := cmd.Flags().GetString("namespace")
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to read namespace flag: %w", err)
+	}
+
+	kclient, namespace, err := newKubeClient(namespace)
+	if err != nil {
+		return nil, "", err
+	}
+
+	return kclient, namespace, checkPermissions(context.TODO(), kclient, rebindAccess(namespace, namespace))
+}
+
+// rebindAccess returns the permissions of a command that recreates claims and volumes in
+// namespace. An empty statefulSetNamespace stands for all namespaces.
+//
+// nolint: goconst
+func rebindAccess(namespace, statefulSetNamespace string) []rbacv1.ResourceAttributes {
+	return []rbacv1.ResourceAttributes{
+		{Group: "", Namespace: namespace, Resource: "persistentvolumeclaims", Verb: "create"},
+		{Group: "", Namespace: namespace, Resource: "persistentvolumeclaims", Verb: "delete"},
+		{Group: "", Namespace: namespace, Resource: "persistentvolumeclaims", Verb: "update"},
+		{Group: "", Namespace: "", Resource: "persistentvolumes", Verb: "create"},
+		{Group: "", Namespace: "", Resource: "persistentvolumes", Verb: "delete"},
+		{Group: "", Namespace: "", Resource: "persistentvolumes", Verb: "patch"},
+		{Group: "", Namespace: namespace, Resource: "pods", Verb: "delete"},
+		{Group: "apps", Namespace: statefulSetNamespace, Resource: "statefulsets", Verb: "patch"},
+	}
 }
 
 func checkPermissions(ctx context.Context, clientset clientkubernetes.Interface, perms []rbacv1.ResourceAttributes) error {

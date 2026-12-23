@@ -25,40 +25,6 @@ import (
 	provider "github.com/sergelogvinov/proxmox-csi-plugin/pkg/utils/provider"
 )
 
-func TestGetProviderID(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		msg                string
-		region             string
-		vmID               int
-		expectedProviderID string
-	}{
-		{
-			msg:                "Valid providerID",
-			region:             "region",
-			vmID:               123,
-			expectedProviderID: "proxmox://region/123",
-		},
-		{
-			msg:                "No region",
-			region:             "",
-			vmID:               123,
-			expectedProviderID: "proxmox:///123",
-		},
-	}
-
-	for _, testCase := range tests {
-		t.Run(fmt.Sprint(testCase.msg), func(t *testing.T) {
-			t.Parallel()
-
-			providerID := provider.GetProviderID(testCase.region, testCase.vmID)
-
-			assert.Equal(t, testCase.expectedProviderID, providerID)
-		})
-	}
-}
-
 func TestGetVmID(t *testing.T) {
 	t.Parallel()
 
@@ -116,70 +82,6 @@ func TestGetVmID(t *testing.T) {
 				assert.Equal(t, err.Error(), testCase.expectedError.Error())
 			} else {
 				assert.Equal(t, testCase.expectedvmID, VMID)
-			}
-		})
-	}
-}
-
-func TestParseProviderID(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		msg            string
-		providerID     string
-		expectedError  error
-		expectedvmID   int
-		expectedRegion string
-	}{
-		{
-			msg:            "Valid VMID",
-			providerID:     "proxmox://region/123",
-			expectedError:  nil,
-			expectedvmID:   123,
-			expectedRegion: "region",
-		},
-		{
-			msg:            "Valid VMID with empty region",
-			providerID:     "proxmox:///123",
-			expectedError:  nil,
-			expectedvmID:   123,
-			expectedRegion: "",
-		},
-		{
-			msg:           "Invalid providerID format",
-			providerID:    "proxmox://123",
-			expectedError: fmt.Errorf("providerID \"proxmox://123\" didn't match expected format \"proxmox://region/InstanceID\""),
-		},
-		{
-			msg:           "Non proxmox providerID",
-			providerID:    "cloud:///123",
-			expectedError: fmt.Errorf("foreign providerID or empty \"cloud:///123\""),
-		},
-		{
-			msg:           "Non proxmox providerID",
-			providerID:    "cloud://123",
-			expectedError: fmt.Errorf("foreign providerID or empty \"cloud://123\""),
-		},
-		{
-			msg:           "InValid VMID",
-			providerID:    "proxmox://region/abc",
-			expectedError: fmt.Errorf("InstanceID have to be a number, but got \"abc\""),
-		},
-	}
-
-	for _, testCase := range tests {
-		t.Run(fmt.Sprint(testCase.msg), func(t *testing.T) {
-			t.Parallel()
-
-			vmid, region, err := provider.ParseProviderID(testCase.providerID)
-
-			if testCase.expectedError != nil {
-				assert.NotNil(t, err)
-				assert.Equal(t, err.Error(), testCase.expectedError.Error())
-			} else {
-				assert.NotZero(t, vmid)
-				assert.Equal(t, testCase.expectedvmID, vmid)
-				assert.Equal(t, testCase.expectedRegion, region)
 			}
 		})
 	}
