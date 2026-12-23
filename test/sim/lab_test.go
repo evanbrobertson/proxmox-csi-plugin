@@ -359,7 +359,7 @@ func TestLabStorageUnknown(t *testing.T) {
 	_, err := l.publish(a, 1)
 	l.must(err)
 
-	status := func() string {
+	storage := func() string {
 		var rs []struct{ Storage, Status string }
 
 		l.get("/cluster/resources?type=storage", &rs)
@@ -377,11 +377,11 @@ func TestLabStorageUnknown(t *testing.T) {
 	defer run("start")
 
 	start := time.Now()
-	for status() == "available" && time.Since(start) < 7*time.Minute {
+	for storage() == "available" && time.Since(start) < 7*time.Minute {
 		time.Sleep(2 * time.Second)
 	}
 
-	t.Logf("the storage is %q %s after pvestatd stopped", status(), time.Since(start).Round(time.Second))
+	t.Logf("the storage is %q %s after pvestatd stopped", storage(), time.Since(start).Round(time.Second))
 
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
@@ -391,7 +391,7 @@ func TestLabStorageUnknown(t *testing.T) {
 
 	run("start")
 
-	for status() != "available" {
+	for storage() != "available" {
 		time.Sleep(time.Second)
 	}
 
@@ -413,7 +413,21 @@ func TestLabStorageUnknown(t *testing.T) {
 		l.must(l.unpublish(a, 2))
 	}
 
-	l.must(l.unpublish(a, 1))
+	// Each pveproxy worker caches the statistics for two seconds, so the next reply can still
+	// say "unknown". The sidecar repeats the call then.
+	for end := time.Now().Add(10 * time.Second); ; time.Sleep(500 * time.Millisecond) {
+		err := l.unpublish(a, 1)
+		if status.Code(err) == codes.Unavailable && time.Now().Before(end) {
+			t.Logf("repeat the detach: %v", err)
+
+			continue
+		}
+
+		l.must(err)
+
+		break
+	}
+
 	l.must(l.remove(a))
 }
 
