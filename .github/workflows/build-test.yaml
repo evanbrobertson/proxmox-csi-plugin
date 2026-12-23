@@ -9,6 +9,8 @@ on:
       - "go.sum"
       - "cmd/**"
       - "pkg/**"
+      - "test/**"
+      - "hack/**"
       - "Dockerfile"
     types:
       - opened
