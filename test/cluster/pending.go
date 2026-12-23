@@ -17,7 +17,10 @@ limitations under the License.
 package cluster
 
 import (
+	"crypto/sha1" //nolint:gosec // Proxmox uses SHA1
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -34,7 +37,7 @@ import (
 	"github.com/sergelogvinov/go-proxmox-rest/fakeapi"
 )
 
-var guestPath = regexp.MustCompile(`^/nodes/[^/]+/qemu/(\d+)/(config|unlink|pending)$`)
+var guestPath = regexp.MustCompile(`^/nodes/[^/]+/qemu/(\d+)/(config|unlink|pending|resize)$`)
 
 // PendingConfig fronts a fake Proxmox cluster with the pending-config
 // semantics fakeapi does not model. The fake's own guest config is the
@@ -44,7 +47,8 @@ var guestPath = regexp.MustCompile(`^/nodes/[^/]+/qemu/(\d+)/(config|unlink|pend
 // deletions hide them.
 //
 // It also serves what fakeapi lacks: PUT .../unlink, as a config deletion, and
-// GET .../pending.
+// GET .../pending. Config replies carry a digest, and a write that names an outdated one is
+// refused.
 type PendingConfig struct {
 	mu  sync.Mutex
 	vms map[int]*pendingVM
@@ -64,6 +68,10 @@ type pendingVM struct {
 	deletions  map[string]bool
 	hotplugErr bool
 	hotplugs   int
+	// afterRead runs once, after the next read of the default config view.
+	afterRead func()
+	// afterCurrentRead does the same for the current view.
+	afterCurrentRead func()
 }
 
 // setPending records a pending value for key, replacing a pending deletion.
@@ -159,6 +167,20 @@ func (p *PendingConfig) FailHotplug(vmid int) {
 	p.vm(vmid).hotplugErr = true
 }
 
+// AfterConfigRead calls change once, after the next read of the config of guest vmid has been
+// answered: the current view if current is set, else the default one. It stands for a change by
+// another process between the read and the write of a call.
+func (p *PendingConfig) AfterConfigRead(vmid int, current bool, change func()) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if current {
+		p.vm(vmid).afterCurrentRead = change
+	} else {
+		p.vm(vmid).afterRead = change
+	}
+}
+
 // HideName lists guest vmid in /cluster/resources without its name, as Proxmox does until the
 // first statistics of the guest arrive.
 func (p *PendingConfig) HideName(vmid int) {
@@ -204,6 +226,12 @@ func (p *PendingConfig) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	vmid, _ := strconv.Atoi(match[1]) //nolint:errcheck // the pattern only matches digits
 	endpoint := match[2]
 
+	if digest := r.URL.Query().Get("digest"); digest != "" && digest != p.digest(r, vmid) {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"data": nil, "message": "checksum mismatch (file change by other user?)\n"})
+
+		return
+	}
+
 	switch {
 	case endpoint == "pending":
 		p.pendingItems(w, r, vmid)
@@ -215,8 +243,8 @@ func (p *PendingConfig) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case endpoint == "config" && r.Method == http.MethodPost:
 		p.revert(r, vmid)
 		p.hotplug(w, r, vmid)
-	case endpoint == "config" && r.Method == http.MethodGet && r.URL.Query().Get("current") != "1":
-		p.pendingView(w, r, vmid)
+	case endpoint == "config" && r.Method == http.MethodGet:
+		p.configView(w, r, vmid, r.URL.Query().Get("current") == "1")
 	default:
 		p.proxy.ServeHTTP(w, r)
 	}
@@ -341,23 +369,60 @@ func (p *PendingConfig) resources(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (p *PendingConfig) pendingView(w http.ResponseWriter, r *http.Request, vmid int) {
+func (p *PendingConfig) configView(w http.ResponseWriter, r *http.Request, vmid int, current bool) {
+	digest := p.digest(r, vmid)
+
+	var after func()
+
 	forward(p, w, r, func(cfg map[string]any) any {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 
-		if vm, ok := p.vms[vmid]; ok {
-			for key, value := range vm.values {
-				cfg[key] = value
-			}
+		vm := p.vm(vmid)
+		cfg["digest"] = digest
 
-			for key := range vm.deletions {
-				delete(cfg, key)
-			}
+		if current {
+			after, vm.afterCurrentRead = vm.afterCurrentRead, nil
+
+			return cfg
+		}
+
+		after, vm.afterRead = vm.afterRead, nil
+
+		for key, value := range vm.values {
+			cfg[key] = value
+		}
+
+		for key := range vm.deletions {
+			delete(cfg, key)
 		}
 
 		return cfg
 	})
+
+	if after != nil {
+		after()
+	}
+}
+
+// digest returns the checksum of the current config of a guest and its pending changes.
+func (p *PendingConfig) digest(r *http.Request, vmid int) string {
+	configReq := r.Clone(r.Context())
+	configReq.Method = http.MethodGet
+	configReq.URL.Path = r.URL.Path[:strings.LastIndex(r.URL.Path, "/")] + "/config"
+	configReq.URL.RawQuery = ""
+
+	rec := httptest.NewRecorder()
+	p.proxy.ServeHTTP(rec, configReq)
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	vm := p.vm(vmid)
+	sum := sha1.New()                                                  //nolint:gosec // Proxmox uses SHA1
+	_, _ = fmt.Fprint(sum, rec.Body.String(), vm.values, vm.deletions) //nolint:errcheck // a hash does not fail
+
+	return hex.EncodeToString(sum.Sum(nil))
 }
 
 // pendingItems serves GET .../pending: one item for each key, with its current value, its

@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -721,7 +720,7 @@ func (d *ControllerService) ControllerPublishVolume(ctx context.Context, request
 	if mc.ObserveRequest(err) != nil {
 		klog.ErrorS(err, "ControllerPublishVolume: failed to attach volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "vmID", id)
 
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, status.Error(vmChangeCode(err), err.Error())
 	}
 
 	if size < params.ResizeSizeBytes {
@@ -729,11 +728,10 @@ func (d *ControllerService) ControllerPublishVolume(ctx context.Context, request
 
 		mc := metrics.NewMetricContext("expandVolume")
 
-		device := deviceNamePrefix + pvInfo["lun"]
-		if err = resizeVMDisk(ctx, cl, vol.Node(), id, device, fmt.Sprintf("%dM", params.ResizeSizeBytes/MiB)); mc.ObserveRequest(err) != nil {
+		if err = expandVolume(ctx, cl, id, vol, params.ResizeSizeBytes); mc.ObserveRequest(err) != nil {
 			klog.ErrorS(err, "ControllerPublishVolume: failed to resize vm disk", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "vmID", id)
 
-			return nil, status.Error(codes.Internal, err.Error())
+			return nil, status.Error(vmChangeCode(err), err.Error())
 		}
 
 		pvInfo[resizeRequired] = "true" // nolint: goconst
@@ -804,7 +802,7 @@ func (d *ControllerService) ControllerUnpublishVolume(ctx context.Context, reque
 	if err := detachVolume(ctx, cl, id, vol); mc.ObserveRequest(err) != nil {
 		klog.ErrorS(err, "ControllerUnpublishVolume: failed to detach volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "vmID", id)
 
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, status.Error(vmChangeCode(err), err.Error())
 	}
 
 	if err := waitDetachVolume(ctx, cl, id, vol); err != nil {
@@ -1197,21 +1195,11 @@ func (d *ControllerService) ControllerExpandVolume(ctx context.Context, request 
 	}
 	defer unlock()
 
-	// The volume may have been detached since the lookup, and its slot given to another one.
-	node, lun, _, err := findAttachedLun(ctx, cl, id, vol)
-	if err != nil {
-		klog.ErrorS(err, "ControllerExpandVolume: failed to find the disk of the volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "vmID", id)
-
-		return nil, status.Error(attachedLunCode(err), err.Error())
-	}
-
 	mc := metrics.NewMetricContext("expandVolume")
-
-	device := deviceNamePrefix + strconv.Itoa(lun)
-	if err = resizeVMDisk(ctx, cl, node, id, device, fmt.Sprintf("%dM", volSizeBytes/MiB)); mc.ObserveRequest(err) != nil {
+	if err = expandVolume(ctx, cl, id, vol, volSizeBytes); mc.ObserveRequest(err) != nil {
 		klog.ErrorS(err, "ControllerExpandVolume: failed to resize vm disk", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "vmID", id)
 
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, status.Error(vmChangeCode(err), err.Error())
 	}
 
 	klog.V(3).InfoS("ControllerExpandVolume: volume expanded", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "vmID", id, "size", volSizeBytes)
@@ -1287,7 +1275,7 @@ func (d *ControllerService) ControllerModifyVolume(ctx context.Context, request 
 	if err = updateVolume(ctx, cl, id, vol, params.ToCFG()); mc.ObserveRequest(err) != nil {
 		klog.ErrorS(err, "ControllerModifyVolume: failed to update volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "vmID", id)
 
-		return nil, status.Error(attachedLunCode(err), err.Error())
+		return nil, status.Error(vmChangeCode(err), err.Error())
 	}
 
 	klog.V(3).InfoS("ControllerModifyVolume: volume modified", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "vmID", id)
@@ -1295,10 +1283,11 @@ func (d *ControllerService) ControllerModifyVolume(ctx context.Context, request 
 	return &csi.ControllerModifyVolumeResponse{}, nil
 }
 
-// attachedLunCode returns the status code for a change to an attached volume that failed.
-// Aborted tells the caller that the volume or its VM moved during the call.
-func attachedLunCode(err error) codes.Code {
-	if errors.Is(err, errVolumeMoved) || errors.Is(err, errVirtualMachineNotFound) {
+// vmChangeCode returns the status code for a change to an attached volume that failed.
+// Aborted tells the caller that the volume, its VM or the config of the VM changed during the
+// call, and that a retry can work.
+func vmChangeCode(err error) codes.Code {
+	if errors.Is(err, errVolumeMoved) || errors.Is(err, errVirtualMachineNotFound) || strings.Contains(err.Error(), configChanged) {
 		return codes.Aborted
 	}
 

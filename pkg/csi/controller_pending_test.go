@@ -98,7 +98,7 @@ func (ts *configuredTestSuite) TestControllerUnpublishVolumeCurrentAndPendingEls
 	pending := testcluster.SetupPendingConfig(ts.T(), ts.fake, ts.s.ProxmoxPool(), "cluster-1")
 
 	// The volume is current at scsi2, and a failed hotplug left it pending at scsi3 too.
-	ts.attachCurrent(pendingTestVMID, "scsi2", "local-lvm:vm-9999-pvc-unpublished")
+	ts.attachCurrent("scsi2", "local-lvm:vm-9999-pvc-unpublished")
 	pending.SetPending(pendingTestVMID, "scsi3", "local-lvm:vm-9999-pvc-unpublished")
 
 	_, err := ts.s.ControllerUnpublishVolume(ts.T().Context(), &proto.ControllerUnpublishVolumeRequest{
@@ -127,11 +127,11 @@ func unpublishedLuns(cfg *qemu.Config) []int {
 	return luns
 }
 
-// attachCurrent attaches file at drive straight in the fake cluster, so it is in the current config.
-func (ts *configuredTestSuite) attachCurrent(vmid int, drive, file string) {
+// attachCurrent attaches file at drive of the test VM straight in the fake cluster, so it is in the current config.
+func (ts *configuredTestSuite) attachCurrent(drive, file string) {
 	cl := ts.fake.Client(ts.T())
 
-	task, err := cl.Nodes("pve-1").Qemu().AttachDrive(ts.T().Context(), vmid, &qemu.AttachDriveOptions{
+	task, err := cl.Nodes("pve-1").Qemu().AttachDrive(ts.T().Context(), pendingTestVMID, &qemu.AttachDriveOptions{
 		Drive:   drive,
 		Options: qemu.Drive{File: file},
 	})
@@ -143,7 +143,7 @@ func (ts *configuredTestSuite) TestControllerPublishVolumeSkipsLunPendingDeletio
 	pending := testcluster.SetupPendingConfig(ts.T(), ts.fake, ts.s.ProxmoxPool(), "cluster-1")
 
 	// A hot-unplug of an old volume at scsi2 failed: it is still current, pending deletion.
-	ts.attachCurrent(pendingTestVMID, "scsi2", "local-lvm:vm-9999-pvc-exist")
+	ts.attachCurrent("scsi2", "local-lvm:vm-9999-pvc-exist")
 	pending.DeletePending(pendingTestVMID, "scsi2")
 
 	resp, err := ts.s.ControllerPublishVolume(ts.T().Context(), pendingTestPublishRequest())
@@ -296,4 +296,72 @@ func (ts *configuredTestSuite) TestControllerPublishVolumeAttachedToAnotherVM() 
 			ts.Require().Equal(status.Errorf(codes.FailedPrecondition, "volume %s is still attached to VM [200]", pendingTestVolume), err)
 		})
 	}
+}
+
+// setDisk replaces a disk of the test VM straight in the fake cluster, as another process does.
+// An empty file removes the disk.
+func (ts *configuredTestSuite) setDisk(drive, file string) {
+	cl := ts.fake.Client(ts.T()).Nodes("pve-1").Qemu()
+
+	ts.Require().NoError(cl.UpdateConfig(ts.T().Context(), pendingTestVMID, &qemu.Config{Delete: []string{drive}}))
+
+	if file != "" {
+		ts.attachCurrent(drive, file)
+	}
+}
+
+// The sidecars that attach and that resize can run in different pods, where no lock of this
+// process helps. Proxmox refuses the write when the config changed since it was read.
+func (ts *configuredTestSuite) TestConfigChangedByAnotherProcess() {
+	const (
+		volumeID = "cluster-1/pve-1/local-lvm/vm-9999-pvc-123"
+		other    = "local-lvm:vm-9999-pvc-exist"
+	)
+
+	ts.Run("ExpandVolume", func() {
+		ts.SetupTest()
+		pending := testcluster.SetupPendingConfig(ts.T(), ts.fake, ts.s.ProxmoxPool(), "cluster-1")
+		pending.AfterConfigRead(pendingTestVMID, true, func() { ts.setDisk("scsi1", other+",size=1G") })
+
+		_, err := ts.s.ControllerExpandVolume(ts.T().Context(), &proto.ControllerExpandVolumeRequest{
+			VolumeId:      volumeID,
+			CapacityRange: &proto.CapacityRange{RequiredBytes: 2 * csi.GiB},
+		})
+		ts.Require().Equal(codes.Aborted, status.Code(err), "%v", err)
+		ts.Require().Equal("1G", ts.currentConfig().SCSI[1].Size)
+	})
+
+	ts.Run("ModifyVolume", func() {
+		ts.SetupTest()
+		pending := testcluster.SetupPendingConfig(ts.T(), ts.fake, ts.s.ProxmoxPool(), "cluster-1")
+		pending.AfterConfigRead(pendingTestVMID, true, func() { ts.setDisk("scsi1", "") })
+
+		_, err := ts.s.ControllerModifyVolume(ts.T().Context(), &proto.ControllerModifyVolumeRequest{
+			VolumeId:          volumeID,
+			MutableParameters: map[string]string{csi.StorageDiskIOPSKey: "100"},
+		})
+		ts.Require().Equal(codes.Aborted, status.Code(err), "%v", err)
+		ts.Require().NotContains(ts.currentConfig().SCSI, 1)
+	})
+
+	ts.Run("PublishVolume", func() {
+		ts.SetupTest()
+		pending := testcluster.SetupPendingConfig(ts.T(), ts.fake, ts.s.ProxmoxPool(), "cluster-1")
+		pending.AfterConfigRead(pendingTestVMID, false, func() { ts.attachCurrent("scsi2", other) })
+
+		_, err := ts.s.ControllerPublishVolume(ts.T().Context(), pendingTestPublishRequest())
+		ts.Require().Equal(codes.Aborted, status.Code(err), "%v", err)
+		ts.Require().Equal(other, ts.currentConfig().SCSI[2].File)
+	})
+}
+
+// The ID of a shared volume has no node, so the resize has to ask the node of the VM.
+func (ts *configuredTestSuite) TestControllerPublishVolumeResizeSharedVolume() {
+	request := pendingTestPublishRequest()
+	request.VolumeId = "cluster-1//smb/9999/vm-9999-volume-smb.raw"
+	request.VolumeContext = map[string]string{csi.StorageIDKey: "smb", "resizeSizeBytes": "2147483648"}
+
+	_, err := ts.s.ControllerPublishVolume(ts.T().Context(), request)
+	ts.Require().NoError(err)
+	ts.Require().Equal("2048M", ts.currentConfig().SCSI[2].Size)
 }
