@@ -58,6 +58,8 @@ type PendingConfig struct {
 	nameless map[int]bool
 	// leftovers holds the node of guests whose node is not in the cluster any more.
 	leftovers map[int]string
+	// configTasks holds the guests with a config change that waits for the lock of the guest.
+	configTasks map[int]bool
 	// inactive makes every node lose its storages.
 	inactive bool
 
@@ -119,10 +121,11 @@ func NewPendingConfig(t *testing.T, cl *fakeapi.Cluster) *PendingConfig {
 	}
 
 	p := &PendingConfig{
-		vms:       map[int]*pendingVM{},
-		nameless:  map[int]bool{},
-		leftovers: map[int]string{},
-		proxy:     httputil.NewSingleHostReverseProxy(upstream),
+		vms:         map[int]*pendingVM{},
+		nameless:    map[int]bool{},
+		leftovers:   map[int]string{},
+		configTasks: map[int]bool{},
+		proxy:       httputil.NewSingleHostReverseProxy(upstream),
 	}
 
 	srv := httptest.NewServer(p)
@@ -203,6 +206,15 @@ func (p *PendingConfig) AddLeftoverGuest(node string, vmid int) {
 	p.leftovers[vmid] = node
 }
 
+// SetConfigTask starts or ends a config change of guest vmid that shows only as a running task,
+// as it does until it has the lock of the guest.
+func (p *PendingConfig) SetConfigTask(vmid int, running bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.configTasks[vmid] = running
+}
+
 // DeactivateStorages makes every node lose its storages: Proxmox still answers, says that the
 // storage is not active and lists no volumes.
 func (p *PendingConfig) DeactivateStorages() {
@@ -225,6 +237,12 @@ func (p *PendingConfig) Hotplugs(vmid int) int {
 func (p *PendingConfig) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/cluster/resources" {
 		p.resources(w, r)
+
+		return
+	}
+
+	if taskListPath.MatchString(r.URL.Path) {
+		p.tasks(w, r)
 
 		return
 	}
@@ -272,6 +290,21 @@ func (p *PendingConfig) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		p.proxy.ServeHTTP(w, r)
 	}
+}
+
+// tasks lists the config changes of SetConfigTask.
+func (p *PendingConfig) tasks(w http.ResponseWriter, r *http.Request) {
+	vmid, _ := strconv.Atoi(r.URL.Query().Get("vmid")) //nolint:errcheck // absent means 0
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	list := []map[string]any{}
+	if p.configTasks[vmid] {
+		list = append(list, map[string]any{"upid": "UPID:pve:1:1:1:qmconfig:", "type": "qmconfig", "id": strconv.Itoa(vmid), "status": "RUNNING"})
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"data": list})
 }
 
 func (p *PendingConfig) isInactive() bool {

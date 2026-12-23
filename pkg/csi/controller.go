@@ -1258,7 +1258,8 @@ func (d *ControllerService) ControllerModifyVolume(ctx context.Context, request 
 // Aborted tells the caller that the volume, its VM or the config of the VM changed during the
 // call, and that a retry can work.
 func vmChangeCode(err error) codes.Code {
-	if errors.Is(err, errVolumeMoved) || errors.Is(err, errVirtualMachineNotFound) || strings.Contains(err.Error(), configChanged) {
+	if errors.Is(err, errVolumeMoved) || errors.Is(err, errVirtualMachineNotFound) || errors.Is(err, errConfigTaskRunning) ||
+		strings.Contains(err.Error(), configChanged) {
 		return codes.Aborted
 	}
 

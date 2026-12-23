@@ -36,6 +36,7 @@ import (
 	"github.com/sergelogvinov/go-proxmox-rest/cluster/replication"
 	"github.com/sergelogvinov/go-proxmox-rest/nodes/qemu"
 	"github.com/sergelogvinov/go-proxmox-rest/nodes/storage"
+	"github.com/sergelogvinov/go-proxmox-rest/nodes/tasks"
 	"github.com/sergelogvinov/proxmox-csi-plugin/pkg/metrics"
 	toolsproxmox "github.com/sergelogvinov/proxmox-csi-plugin/pkg/tools/proxmox"
 	volume "github.com/sergelogvinov/proxmox-csi-plugin/pkg/utils/volume"
@@ -69,6 +70,9 @@ var errVirtualMachineNotFound = errors.New("virtual machine not found")
 // errVolumeMoved indicates that the VM no longer has the volume that it had when the call
 // looked it up.
 var errVolumeMoved = errors.New("volume is not attached to the virtual machine any more")
+
+// errConfigTaskRunning indicates that Proxmox still works on an earlier change of the VM.
+var errConfigTaskRunning = errors.New("a change of the virtual machine config is still running")
 
 // errNotSCSI indicates that the VM has the volume on a disk that the plugin did not attach.
 var errNotSCSI = errors.New("volume is already a disk of the virtual machine, but not a SCSI one")
@@ -863,6 +867,31 @@ func detachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volu
 
 		if err := cl.Nodes(node).Qemu().Unlink(ctx, id, &qemu.UnlinkOptions{IDList: []string{device}}); err != nil {
 			return fmt.Errorf("failed to unlink disk: %v", err)
+		}
+
+		return nil
+	}
+
+	return checkNoConfigTask(ctx, cl, node, id)
+}
+
+// checkNoConfigTask returns errConfigTaskRunning while a config change of the VM runs. When the
+// caller of an attach is gone, Proxmox goes on with it, and the disk is in no view of the config
+// until the task has the lock of the VM. A detach in that time must not say that the VM does not
+// have the volume. Proxmox lists the tasks of its own credentials without another permission.
+func checkNoConfigTask(ctx context.Context, cl *proxmoxrest.Client, node string, id int) error {
+	list, err := cl.Nodes(node).Tasks().List(ctx, &tasks.ListOptions{
+		Source:     tasks.SourceActive,
+		TypeFilter: "qmconfig",
+		VMID:       id,
+	})
+	if err != nil {
+		return fmt.Errorf("failed to list the tasks of vm %d: %w", id, err)
+	}
+
+	for _, task := range list {
+		if task.Status == "RUNNING" || task.Status == "" {
+			return fmt.Errorf("%w: vm %d, task %s", errConfigTaskRunning, id, task.UPID)
 		}
 	}
 

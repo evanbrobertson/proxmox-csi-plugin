@@ -447,3 +447,22 @@ func (ts *configuredTestSuite) TestControllerPublishVolumeOnOtherBusOfTheVM() {
 	ts.Require().Equal(codes.FailedPrecondition, status.Code(err), "%v", err)
 	ts.Require().Empty(unpublishedLuns(ts.currentConfig()))
 }
+
+// The controller died after it asked for an attach. Proxmox still does it, and shows the disk
+// only after the change has the lock of the VM.
+func (ts *configuredTestSuite) TestControllerUnpublishVolumeAttachStillQueued() {
+	pending := testcluster.SetupPendingConfig(ts.T(), ts.fake, ts.s.ProxmoxPool(), "cluster-1")
+	pending.SetConfigTask(pendingTestVMID, true)
+
+	request := &proto.ControllerUnpublishVolumeRequest{NodeId: pendingTestNodeID, VolumeId: pendingTestVolume}
+
+	_, err := ts.s.ControllerUnpublishVolume(ts.T().Context(), request)
+	ts.Require().Equal(codes.Aborted, status.Code(err), "%v", err)
+
+	ts.attachCurrent("scsi2", "local-lvm:vm-9999-pvc-unpublished")
+	pending.SetConfigTask(pendingTestVMID, false)
+
+	_, err = ts.s.ControllerUnpublishVolume(ts.T().Context(), request)
+	ts.Require().NoError(err)
+	ts.Require().Empty(unpublishedLuns(ts.currentConfig()))
+}
