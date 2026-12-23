@@ -336,6 +336,29 @@ func TestExpandAfterMove(t *testing.T) {
 	})
 }
 
+// The same for modify: the caller learns that the volume moved, and no drive is written.
+func TestModifyAfterMove(t *testing.T) {
+	w := sanCluster()
+
+	Run(t, 1, w, func(s *Sim) {
+		_, err := s.Publish(sanA, "worker-1", nil)
+		must(t, err)
+
+		modify := s.Go("modify a", s.modifyFn(sanA, map[string]string{"diskIOPS": "100"}))
+		s.StopBefore(modify, "GET", "/qemu/103/config") // the lookup has read VM 101 already
+
+		must(t, s.Unpublish(sanA, "worker-1"))
+		_, err = s.Publish(sanB, "worker-1", nil)
+		must(t, err)
+		s.Finish(modify)
+
+		a, b := w.DiskSlots(101, "san:vm-9999-pvc-a"), w.Drive(101, "scsi1")
+		if status.Code(modify.Err) != codes.Aborted || len(a) != 0 || strings.Contains(b, "iops_rd") {
+			t.Errorf("modify: %v, want Aborted; a is on %v and the slot of b is %q", modify.Err, a, b)
+		}
+	})
+}
+
 // Modify writes the drive back into the slot it read earlier, also without the lock.
 func TestModifyHoldsSlot(t *testing.T) {
 	w := sanCluster()
