@@ -30,16 +30,6 @@ const (
 
 var providerIDRegexp = regexp.MustCompile(`^` + ProviderName + `://([^/]*)/([^/]+)$`)
 
-// GetProviderID returns the magic providerID for kubernetes node.
-func GetProviderID(region string, vmid int) string {
-	return fmt.Sprintf("%s://%s/%d", ProviderName, region, vmid)
-}
-
-// GetProviderIDFromUUID returns the magic providerID for kubernetes node.
-func GetProviderIDFromUUID(uuid string) string {
-	return fmt.Sprintf("%s://%s", ProviderName, uuid)
-}
-
 // GetVMID returns the VM ID from the providerID.
 func GetVMID(providerID string) (int, error) {
 	if !strings.HasPrefix(providerID, ProviderName) {
@@ -57,23 +47,4 @@ func GetVMID(providerID string) (int, error) {
 	}
 
 	return vmID, nil
-}
-
-// ParseProviderID returns the vmID and region from the providerID.
-func ParseProviderID(providerID string) (int, string, error) {
-	if !strings.HasPrefix(providerID, ProviderName) {
-		return 0, "", fmt.Errorf("foreign providerID or empty \"%s\"", providerID)
-	}
-
-	matches := providerIDRegexp.FindStringSubmatch(providerID)
-	if len(matches) != 3 {
-		return 0, "", fmt.Errorf("providerID \"%s\" didn't match expected format \"%s://region/InstanceID\"", providerID, ProviderName)
-	}
-
-	vmID, err := strconv.Atoi(matches[2])
-	if err != nil {
-		return 0, "", fmt.Errorf("InstanceID have to be a number, but got \"%s\"", matches[2])
-	}
-
-	return vmID, matches[1], nil
 }
