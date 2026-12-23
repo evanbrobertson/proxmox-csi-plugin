@@ -56,30 +56,31 @@ const (
 	AnnotationProxmoxInstanceID = Group + "/instance-id"
 )
 
-// VMLocks serializes the changes to one VM. Every call that reads a VM's disks and then
-// writes to a slot has to hold it across both, or the slot can change hands in between.
-type VMLocks struct {
+// Locks serializes the changes to one VM and to one volume. Every call that reads a VM's
+// disks and then writes to a slot has to hold the VM's lock across both, or the slot can
+// change hands in between.
+type Locks struct {
 	locks sync.Map
 }
 
-// NewVMLocks creates a new instance of VMLocks.
-func NewVMLocks() *VMLocks {
-	return &VMLocks{}
+// NewLocks creates a new instance of Locks.
+func NewLocks() *Locks {
+	return &Locks{}
 }
 
-// Lock locks a VM. It gives up when ctx ends.
-func (v *VMLocks) Lock(ctx context.Context, region string, vmID int) (unlock func(), err error) {
-	return v.lock(ctx, region+"/"+strconv.Itoa(vmID))
+// LockVM locks a VM. It gives up when ctx ends.
+func (l *Locks) LockVM(ctx context.Context, region string, vmID int) (unlock func(), err error) {
+	return l.lock(ctx, region+"/"+strconv.Itoa(vmID))
 }
 
 // LockVolume keeps two calls from attaching one volume to two VMs, for which each would hold
 // a different VM lock. A call that needs both takes this one first.
-func (v *VMLocks) LockVolume(ctx context.Context, vol *volume.Volume) (unlock func(), err error) {
-	return v.lock(ctx, "volume/"+vol.Cluster()+"/"+vol.Node()+"/"+vol.Storage()+"/"+vol.Disk())
+func (l *Locks) LockVolume(ctx context.Context, vol *volume.Volume) (unlock func(), err error) {
+	return l.lock(ctx, "volume/"+vol.Cluster()+"/"+vol.Node()+"/"+vol.Storage()+"/"+vol.Disk())
 }
 
-func (v *VMLocks) lock(ctx context.Context, key string) (unlock func(), err error) {
-	actual, _ := v.locks.LoadOrStore(key, make(chan struct{}, 1))
+func (l *Locks) lock(ctx context.Context, key string) (unlock func(), err error) {
+	actual, _ := l.locks.LoadOrStore(key, make(chan struct{}, 1))
 	held := actual.(chan struct{})
 
 	select {

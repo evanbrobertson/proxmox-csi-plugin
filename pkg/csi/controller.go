@@ -81,7 +81,7 @@ type ControllerService struct {
 	vmID     int
 
 	storageCapacity *cache.Cache
-	vmLocks         *VMLocks
+	locks           *Locks
 	copyTasks       *copytask.Tracker
 }
 
@@ -127,8 +127,8 @@ func (d *ControllerService) ProxmoxPool() *pxpool.ProxmoxPool {
 
 // Init initializes the controller service
 func (d *ControllerService) Init() {
-	if d.vmLocks == nil {
-		d.vmLocks = NewVMLocks()
+	if d.locks == nil {
+		d.locks = NewLocks()
 	}
 
 	if d.storageCapacity == nil {
@@ -669,7 +669,7 @@ func (d *ControllerService) ControllerPublishVolume(ctx context.Context, request
 		return nil, err
 	}
 
-	unlockVolume, err := d.vmLocks.LockVolume(ctx, vol)
+	unlockVolume, err := d.locks.LockVolume(ctx, vol)
 	if err != nil {
 		return nil, err
 	}
@@ -690,7 +690,7 @@ func (d *ControllerService) ControllerPublishVolume(ctx context.Context, request
 		return nil, status.Errorf(codes.FailedPrecondition, "volume %s is still attached to VM %v", vol.VolumeID(), others)
 	}
 
-	unlock, err := d.vmLocks.Lock(ctx, vol.Cluster(), id)
+	unlock, err := d.locks.LockVM(ctx, vol.Cluster(), id)
 	if err != nil {
 		return nil, err
 	}
@@ -789,7 +789,7 @@ func (d *ControllerService) ControllerUnpublishVolume(ctx context.Context, reque
 		}
 	}
 
-	unlock, err := d.vmLocks.Lock(ctx, vol.Cluster(), id)
+	unlock, err := d.locks.LockVM(ctx, vol.Cluster(), id)
 	if err != nil {
 		return nil, err
 	}
@@ -1186,18 +1186,18 @@ func (d *ControllerService) ControllerExpandVolume(ctx context.Context, request 
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
-	unlock, err := d.vmLocks.Lock(ctx, vol.Cluster(), id)
+	unlock, err := d.locks.LockVM(ctx, vol.Cluster(), id)
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
 
 	// The volume may have been detached since the lookup, and its slot given to another one.
-	node, lun, err := findAttachedLun(ctx, cl, id, vol)
+	node, lun, _, err := findAttachedLun(ctx, cl, id, vol)
 	if err != nil {
-		klog.ErrorS(err, "ControllerExpandVolume: volume moved during the call", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "vmID", id)
+		klog.ErrorS(err, "ControllerExpandVolume: failed to find the disk of the volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "vmID", id)
 
-		return nil, status.Error(codes.Aborted, err.Error())
+		return nil, status.Error(attachedLunCode(err), err.Error())
 	}
 
 	mc := metrics.NewMetricContext("expandVolume")
@@ -1270,7 +1270,7 @@ func (d *ControllerService) ControllerModifyVolume(ctx context.Context, request 
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
-	unlock, err := d.vmLocks.Lock(ctx, vol.Cluster(), id)
+	unlock, err := d.locks.LockVM(ctx, vol.Cluster(), id)
 	if err != nil {
 		return nil, err
 	}
@@ -1282,12 +1282,22 @@ func (d *ControllerService) ControllerModifyVolume(ctx context.Context, request 
 	if err = updateVolume(ctx, cl, id, vol, params.ToCFG()); mc.ObserveRequest(err) != nil {
 		klog.ErrorS(err, "ControllerModifyVolume: failed to update volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "vmID", id)
 
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, status.Error(attachedLunCode(err), err.Error())
 	}
 
 	klog.V(3).InfoS("ControllerModifyVolume: volume modified", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "vmID", id)
 
 	return &csi.ControllerModifyVolumeResponse{}, nil
+}
+
+// attachedLunCode returns the status code for a change to an attached volume that failed.
+// Aborted tells the caller that the volume or its VM moved during the call.
+func attachedLunCode(err error) codes.Code {
+	if errors.Is(err, errVolumeMoved) || errors.Is(err, errVirtualMachineNotFound) {
+		return codes.Aborted
+	}
+
+	return codes.Internal
 }
 
 func (d *ControllerService) getVMIDbyNode(ctx context.Context, nodeName string) (int, string, error) { // nolint:unparam

@@ -35,7 +35,6 @@ import (
 	"github.com/sergelogvinov/go-proxmox-rest/cluster/replication"
 	"github.com/sergelogvinov/go-proxmox-rest/nodes/qemu"
 	"github.com/sergelogvinov/go-proxmox-rest/nodes/storage"
-	"github.com/sergelogvinov/go-proxmox-rest/task"
 	"github.com/sergelogvinov/proxmox-csi-plugin/pkg/metrics"
 	toolsproxmox "github.com/sergelogvinov/proxmox-csi-plugin/pkg/tools/proxmox"
 	volume "github.com/sergelogvinov/proxmox-csi-plugin/pkg/utils/volume"
@@ -65,6 +64,10 @@ const (
 // this package keeps one so call sites can distinguish "not published"/"already
 // gone" from a real API error, the same way they could against the legacy client.
 var errVirtualMachineNotFound = errors.New("virtual machine not found")
+
+// errVolumeMoved indicates that the VM no longer has the volume that it had when the call
+// looked it up.
+var errVolumeMoved = errors.New("volume is not attached to the virtual machine any more")
 
 // errStorageNotFound indicates that a storage is missing from the storage list,
 // either absent or not visible to the credentials.
@@ -286,7 +289,7 @@ func otherVMsWithVolume(ctx context.Context, cl *proxmoxrest.Client, vol *volume
 				}
 
 				for _, drive := range cfg.SCSI {
-					found[i] = found[i] || drive.File == vol.Storage()+":"+vol.Disk()
+					found[i] = found[i] || drive.File == vol.VolID()
 				}
 			}
 		})
@@ -732,13 +735,8 @@ func attachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volu
 			drive := cfgs.Current.SCSI[lun]
 			drive.WWN = "0x" + wwm
 
-			task, err := setDrive(ctx, cl, node, id, lun, drive)
-			if err != nil {
-				return nil, fmt.Errorf("unable to set disk wwn: %v, drive=%+v", err, drive)
-			}
-
-			if err := toolsproxmox.WaitTask(ctx, task, 5*time.Minute); err != nil {
-				return nil, fmt.Errorf("unable to update virtual machine disk: %w", err)
+			if err := setDrive(ctx, cl, node, id, lun, drive); err != nil {
+				return nil, fmt.Errorf("unable to set disk wwn: %w, drive=%+v", err, drive)
 			}
 		}
 	} else {
@@ -750,16 +748,11 @@ func attachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volu
 			wwm = generateWWN(vol.PV(), lun)
 
 			drive := driveOptions(qemu.Drive{}, options)
-			drive.File = vol.Storage() + ":" + vol.Disk()
+			drive.File = vol.VolID()
 			drive.WWN = "0x" + wwm
 
-			task, err := setDrive(ctx, cl, node, id, lun, drive)
-			if err != nil {
-				return nil, fmt.Errorf("unable to attach disk: %v, drive=%+v", err, drive)
-			}
-
-			if err := toolsproxmox.WaitTask(ctx, task, 5*time.Minute); err != nil {
-				return nil, fmt.Errorf("unable to attach virtual machine disk: %w", err)
+			if err := setDrive(ctx, cl, node, id, lun, drive); err != nil {
+				return nil, fmt.Errorf("unable to attach disk: %w, drive=%+v", err, drive)
 			}
 
 			if err := waitAttachVolume(ctx, cl, id, vol); err != nil {
@@ -816,60 +809,51 @@ func detachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volu
 	return nil
 }
 
-// findAttachedLun returns the node of the VM and the lun that holds vol now.
-func findAttachedLun(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volume.Volume) (node string, lun int, err error) {
+// findAttachedLun returns the node of the VM and the lun and drive that hold vol now. The
+// error wraps errVolumeMoved when the VM does not have vol.
+func findAttachedLun(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volume.Volume) (node string, lun int, drive qemu.Drive, err error) {
 	node, err = findVMNode(ctx, cl, id)
 	if err != nil {
-		return "", 0, fmt.Errorf("failed to find vm %d: %w", id, err)
+		return "", 0, qemu.Drive{}, fmt.Errorf("failed to find vm %d: %w", id, err)
 	}
 
 	cfg, err := toolsproxmox.GetVMCurrentConfig(ctx, cl, node, id)
 	if err != nil {
-		return "", 0, fmt.Errorf("failed to get vm config: %w", err)
+		return "", 0, qemu.Drive{}, fmt.Errorf("failed to get vm config: %w", err)
 	}
 
 	lun, ok := toolsproxmox.VolumeLun(cfg, vol.Disk())
 	if !ok {
-		return "", 0, fmt.Errorf("volume %s is not attached to VM %d any more", vol.VolumeID(), id)
+		return "", 0, qemu.Drive{}, fmt.Errorf("%w: volume %s, vm %d", errVolumeMoved, vol.VolumeID(), id)
 	}
 
-	return node, lun, nil
+	return node, lun, cfg.SCSI[lun], nil
 }
 
-// setDrive writes one SCSI slot. The returned task has already ended if that took less than
-// toolsproxmox.ServerWait.
-func setDrive(ctx context.Context, cl *proxmoxrest.Client, node string, id, lun int, drive qemu.Drive) (*task.Task, error) {
-	return cl.Nodes(node).Qemu().UpdateConfigAsync(ctx, id, &qemu.Config{
+// setDrive writes one SCSI slot and waits until Proxmox has done it. It does not use the
+// library's AttachDrive, which cannot ask Proxmox to hold the reply.
+func setDrive(ctx context.Context, cl *proxmoxrest.Client, node string, id, lun int, drive qemu.Drive) error {
+	task, err := cl.Nodes(node).Qemu().UpdateConfigAsync(ctx, id, &qemu.Config{
 		SCSI:            map[int]qemu.Drive{lun: drive},
 		BackgroundDelay: toolsproxmox.ServerWait,
 	})
+	if err != nil {
+		return err
+	}
+
+	return toolsproxmox.WaitTask(ctx, task, 5*time.Minute)
 }
 
 func updateVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volume.Volume, options map[string]string) error {
-	node, err := findVMNode(ctx, cl, id)
+	node, lun, drive, err := findAttachedLun(ctx, cl, id, vol)
 	if err != nil {
-		return fmt.Errorf("failed to get vm config: %v", err)
+		return err
 	}
 
-	cfg, err := toolsproxmox.GetVMCurrentConfig(ctx, cl, node, id)
-	if err != nil {
-		return fmt.Errorf("failed to get vm config: %v", err)
-	}
+	drive = driveOptions(drive, options)
 
-	lun, ok := toolsproxmox.VolumeLun(cfg, vol.Disk())
-	if !ok {
-		return fmt.Errorf("volume is not attached to VM %d", id)
-	}
-
-	drive := driveOptions(cfg.SCSI[lun], options)
-
-	task, err := setDrive(ctx, cl, node, id, lun, drive)
-	if err != nil {
-		return fmt.Errorf("unable to update disk: %v, drive=%+v", err, drive)
-	}
-
-	if err := toolsproxmox.WaitTask(ctx, task, 5*time.Minute); err != nil {
-		return fmt.Errorf("unable to update virtual machine disk: %w", err)
+	if err := setDrive(ctx, cl, node, id, lun, drive); err != nil {
+		return fmt.Errorf("unable to update disk: %w, drive=%+v", err, drive)
 	}
 
 	return nil
