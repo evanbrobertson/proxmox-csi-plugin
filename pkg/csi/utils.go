@@ -167,61 +167,47 @@ func storageResource(ctx context.Context, cl *proxmoxrest.Client, storageID stri
 
 // storageNodes returns the nodes storageID is currently available on.
 func storageNodes(ctx context.Context, cl *proxmoxrest.Client, storageID string) ([]string, error) {
-	nodes, _, err := storageNodesByStatus(ctx, cl, storageID)
+	st, err := getStorageState(ctx, cl, storageID)
 
-	return nodes, err
+	return st.available, err
 }
 
-// storageNodesByStatus returns the nodes storageID is currently available on, and those whose
-// own part of it cannot be looked at now. A shared storage has no such part: every node sees
-// the same volumes.
-func storageNodesByStatus(ctx context.Context, cl *proxmoxrest.Client, storageID string) (available, unseen []string, err error) {
+// storageState is where a storage can be looked at now.
+type storageState struct {
+	// listed is false when no node has the storage: it is removed or disabled, or the
+	// credentials may not see it.
+	listed bool
+	shared bool
+	// available holds the nodes the storage is available on.
+	available []string
+	// unseen holds the nodes whose own part of the storage cannot be looked at. A shared
+	// storage has no such part: every node sees the same volumes.
+	unseen []string
+}
+
+func getStorageState(ctx context.Context, cl *proxmoxrest.Client, storageID string) (storageState, error) {
 	resources, err := cl.Cluster().Resources().List(ctx, pxcluster.ListFilter{
 		Type:      pxcluster.ResourceTypeStorage,
 		StorageID: storageID,
 	})
 	if err != nil {
-		return nil, nil, err
+		return storageState{}, err
 	}
 
+	st := storageState{listed: len(resources) > 0}
+
 	for _, rs := range resources {
+		st.shared = st.shared || rs.Shared != 0
+
 		switch {
 		case rs.Status == "available":
-			available = append(available, rs.Node)
+			st.available = append(st.available, rs.Node)
 		case rs.Shared == 0:
-			unseen = append(unseen, rs.Node)
+			st.unseen = append(st.unseen, rs.Node)
 		}
 	}
 
-	return available, unseen, nil
-}
-
-// volumeNodes returns the candidate nodes for vol: its own node if set, otherwise
-// every node the volume's storage is currently available on.
-func volumeNodes(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume) ([]string, error) {
-	if vol.Node() != "" {
-		return []string{vol.Node()}, nil
-	}
-
-	nodes, err := storageNodes(ctx, cl, vol.Storage())
-	if err != nil {
-		return nil, fmt.Errorf("failed to find zones for storage %s: %v", vol.Storage(), err)
-	}
-
-	return nodes, nil
-}
-
-func getNodeForVolume(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume) (string, error) {
-	nodes, err := volumeNodes(ctx, cl, vol)
-	if err != nil {
-		return "", err
-	}
-
-	if len(nodes) == 0 {
-		return "", fmt.Errorf("failed to find best zone for storage %s", vol.Storage())
-	}
-
-	return nodes[0], nil
+	return st, nil
 }
 
 // getVMByAttachedVolume returns the VM that has vol on a disk now.

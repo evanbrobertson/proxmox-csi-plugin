@@ -538,7 +538,7 @@ func (d *ControllerService) DeleteVolume(ctx context.Context, request *csi.Delet
 		return nil, status.Error(codes.Internal, fmt.Sprintf("failed to delete replication: %s, %v", vol.VolumeID(), err))
 	}
 
-	_, err = d.checkVolume(ctx, vol)
+	_, node, err := d.findVolume(ctx, vol)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
 			klog.V(3).InfoS("DeleteVolume: zone or volume not found", "volumeID", vol.VolumeID())
@@ -555,15 +555,6 @@ func (d *ControllerService) DeleteVolume(ctx context.Context, request *csi.Delet
 		klog.ErrorS(err, "DeleteVolume: failed to check volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
 
 		return nil, err
-	}
-
-	node := vol.Node()
-	if node == "" {
-		if node, err = getNodeForVolume(ctx, cl, vol); err != nil {
-			klog.ErrorS(err, "DeleteVolume: failed to get node for volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
-
-			return nil, status.Error(codes.Internal, fmt.Sprintf("failed to get node for volume: %s, %v", vol.VolumeID(), err))
-		}
 	}
 
 	// Note the copy recorded for the volume before deleting it, so that only
@@ -971,23 +962,14 @@ func (d *ControllerService) CreateSnapshot(ctx context.Context, request *csi.Cre
 		return nil, err
 	}
 
-	_, err = d.checkVolume(ctx, vol)
+	_, node, err := d.findVolume(ctx, vol)
 	if err != nil {
 		klog.ErrorS(err, "CreateSnapshot: failed to check volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
 
 		return nil, err
 	}
 
-	if vol.Node() == "" {
-		node, err := getNodeForVolume(ctx, cl, vol)
-		if err != nil {
-			klog.ErrorS(err, "CreateSnapshot: failed to get node for volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
-
-			return nil, status.Error(codes.Internal, fmt.Sprintf("failed to get node for volume: %s, %v", vol.VolumeID(), err))
-		}
-
-		vol.SetNode(node)
-	}
+	vol.SetNode(node)
 
 	snapshotID := vol.CopyVolume(fmt.Sprintf("vm-%d-%s", d.vmID, name))
 
@@ -1080,7 +1062,7 @@ func (d *ControllerService) DeleteSnapshot(ctx context.Context, request *csi.Del
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
-	_, err = d.checkVolume(ctx, vol)
+	_, node, err := d.findVolume(ctx, vol)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
 			klog.V(3).InfoS("DeleteSnapshot: zone or volume not found", "volumeID", vol.VolumeID())
@@ -1097,15 +1079,6 @@ func (d *ControllerService) DeleteSnapshot(ctx context.Context, request *csi.Del
 		klog.ErrorS(err, "DeleteSnapshot: failed to check volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
 
 		return nil, err
-	}
-
-	node := vol.Node()
-	if node == "" {
-		if node, err = getNodeForVolume(ctx, cl, vol); err != nil {
-			klog.ErrorS(err, "DeleteSnapshot: failed to get node for volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
-
-			return nil, status.Error(codes.Internal, fmt.Sprintf("failed to get node for volume: %s, %v", vol.VolumeID(), err))
-		}
 	}
 
 	// Note the copy recorded for the volume before deleting it, so that only
@@ -1412,77 +1385,102 @@ func (d *ControllerService) getCurrentVolumeAttributesClassParameters(ctx contex
 	return params, nil
 }
 
+// checkVolume returns the size of an existing volume.
 func (d *ControllerService) checkVolume(ctx context.Context, vol *volume.Volume) (int64, error) {
+	size, _, err := d.findVolume(ctx, vol)
+
+	return size, err
+}
+
+// findVolume returns the size of a volume and a node that has it. NotFound means that the
+// volume is gone, so every case where that is not known has another code.
+func (d *ControllerService) findVolume(ctx context.Context, vol *volume.Volume) (size int64, node string, err error) {
 	cl, err := d.pxpool.Get(vol.Cluster())
 	if err != nil {
-		return 0, status.Error(codes.Internal, err.Error())
+		return 0, "", status.Error(codes.Internal, err.Error())
 	}
+
+	st, err := getStorageState(ctx, cl, vol.Storage())
+	if err != nil {
+		return 0, "", status.Error(codes.Internal, err.Error())
+	}
+
+	anyNode := vol.Node() == ""
 
 	if vol.Zone() != "" {
 		nodes, err := cl.Cluster().Resources().List(ctx, cluster.ListFilter{Type: cluster.ResourceTypeNode})
 		if err != nil {
-			return 0, status.Error(codes.Internal, err.Error())
+			return 0, "", status.Error(codes.Internal, err.Error())
 		}
 
 		if !slices.ContainsFunc(nodes, func(rs cluster.Resource) bool { return rs.Node == vol.Zone() }) {
-			return 0, status.Errorf(codes.NotFound, "zone %s not found in cluster %s", vol.Zone(), vol.Cluster())
-		}
-	}
-
-	// Check shared storage volumes across all nodes in the cluster
-	if vol.Node() == "" {
-		probeVol, err := volume.NewVolumeFromVolumeID(vol.VolumeID())
-		if err != nil {
-			return 0, status.Error(codes.Internal, err.Error())
-		}
-
-		nodes, unseen, err := storageNodesByStatus(ctx, cl, probeVol.Storage())
-		if err != nil {
-			return 0, status.Error(codes.Internal, err.Error())
-		}
-
-		// Proxmox reports a storage as "unknown" when its host stops sending statistics.
-		// Nothing was probed then, so this must not read as "the volume is gone": detach and
-		// delete would succeed without doing anything.
-		if len(nodes) == 0 {
-			return 0, status.Errorf(codes.Unavailable, "storage %s is not available on any node, cannot look up volume %s", vol.Storage(), vol.VolumeID())
-		}
-
-		for _, n := range nodes {
-			probeVol.SetNode(n)
-
-			size, err := getVolumeSize(ctx, cl, probeVol)
-			if err != nil {
-				if err.Error() == ErrorNotFound {
-					continue
-				}
-
-				return 0, status.Error(codes.Internal, err.Error())
+			if !st.shared {
+				return 0, "", status.Errorf(codes.NotFound, "zone %s not found in cluster %s", vol.Zone(), vol.Cluster())
 			}
 
-			klog.V(5).InfoS("checkVolume: determined node for volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "node", n)
-
-			return size, nil
+			// An old ID of a shared volume names the node that created it. The volume
+			// outlives that node.
+			anyNode = true
 		}
-
-		// The same for one node: a replicated volume is only on some of them.
-		if len(unseen) > 0 {
-			return 0, status.Errorf(codes.Unavailable, "storage %s is not available on %s, cannot tell whether volume %s exists", vol.Storage(), strings.Join(unseen, ", "), vol.VolumeID())
-		}
-
-		return 0, status.Errorf(codes.NotFound, "volume %s not found in any node for storage %s", vol.VolumeID(), vol.Storage())
 	}
 
-	size, err := getVolumeSize(ctx, cl, vol)
+	if anyNode {
+		return findVolumeOnAnyNode(ctx, cl, vol, st)
+	}
+
+	size, err = getVolumeSize(ctx, cl, vol)
 	if err != nil {
 		if err.Error() == ErrorNotFound {
-			return 0, status.Errorf(codes.NotFound, "volume %s not found", vol.VolumeID())
+			return 0, "", status.Errorf(codes.NotFound, "volume %s not found", vol.VolumeID())
 		}
 
-		return 0, status.Error(codes.Internal, err.Error())
+		return 0, "", status.Error(codes.Internal, err.Error())
 	}
 
-	return size, nil
+	return size, vol.Node(), nil
+}
+
+func findVolumeOnAnyNode(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume, st storageState) (size int64, node string, err error) {
+	if !st.listed {
+		return 0, "", status.Errorf(codes.FailedPrecondition,
+			"storage %s is removed or disabled in cluster %s, or its permissions are missing: cannot tell whether volume %s exists", vol.Storage(), vol.Cluster(), vol.VolumeID())
+	}
+
+	// Proxmox reports a storage as "unknown" when its host stops sending statistics.
+	// Nothing was probed then, so this must not read as "the volume is gone": a delete
+	// would succeed without doing anything.
+	if len(st.available) == 0 {
+		return 0, "", status.Errorf(codes.Unavailable, "storage %s is not available on any node, cannot look up volume %s", vol.Storage(), vol.VolumeID())
+	}
+
+	probeVol, err := volume.NewVolumeFromVolumeID(vol.VolumeID())
+	if err != nil {
+		return 0, "", status.Error(codes.Internal, err.Error())
+	}
+
+	for _, n := range st.available {
+		probeVol.SetNode(n)
+
+		size, err := getVolumeSize(ctx, cl, probeVol)
+		if err != nil {
+			if err.Error() == ErrorNotFound {
+				continue
+			}
+
+			return 0, "", status.Error(codes.Internal, err.Error())
+		}
+
+		klog.V(5).InfoS("findVolume: determined node for volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "node", n)
+
+		return size, n, nil
+	}
+
+	// The same for one node: a replicated volume is only on some of them.
+	if len(st.unseen) > 0 {
+		return 0, "", status.Errorf(codes.Unavailable, "storage %s is not available on %s, cannot tell whether volume %s exists", vol.Storage(), strings.Join(st.unseen, ", "), vol.VolumeID())
+	}
+
+	return 0, "", status.Errorf(codes.NotFound, "volume %s not found in any node for storage %s", vol.VolumeID(), vol.Storage())
 }
 
 // copyGRPCError turns an error of a copytask.Tracker into a gRPC status:

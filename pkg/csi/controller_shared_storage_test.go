@@ -21,6 +21,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/sergelogvinov/go-proxmox-rest/nodes/storage"
+
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -144,4 +146,37 @@ func (ts *configuredTestSuite) TestCreateVolumeCloneOnSharedStorage() {
 			}
 		})
 	}
+}
+
+// Volumes whose ID names no node that is left. The delete has to go to a node that has the
+// volume, and must not report success for a volume that it could not look for.
+func (ts *configuredTestSuite) TestDeleteVolumeOnAnyNode() {
+	ts.Run("ReplicatedVolumeOnTheSecondNode", func() {
+		ts.SetupTest()
+
+		// zfs is a storage of the same name on pve-1 and pve-2, each with its own volumes.
+		content := ts.fake.Client(ts.T()).Nodes("pve-2").Storage().Content("zfs")
+		_, err := content.Create(ts.T().Context(), &storage.CreateVolumeOptions{Filename: "vm-9999-pvc-second", VMID: 9999, Size: "1048576"})
+		ts.Require().NoError(err)
+		ts.Require().True(ts.storageHasVolume("pve-2", "zfs", "zfs:vm-9999-pvc-second"))
+
+		_, err = ts.s.DeleteVolume(ts.T().Context(), &proto.DeleteVolumeRequest{VolumeId: "cluster-1//zfs/vm-9999-pvc-second"})
+		ts.Require().NoError(err)
+		ts.Require().False(ts.storageHasVolume("pve-2", "zfs", "zfs:vm-9999-pvc-second"))
+	})
+
+	ts.Run("SharedVolumeOfARemovedNode", func() {
+		ts.SetupTest()
+
+		_, err := ts.s.DeleteVolume(ts.T().Context(), &proto.DeleteVolumeRequest{VolumeId: "cluster-1/pve-removed/ceph/vm-9999-pvc-ceph-source"})
+		ts.Require().NoError(err)
+		ts.Require().False(ts.storageHasVolume("pve-1", "ceph", "ceph:vm-9999-pvc-ceph-source"))
+	})
+
+	ts.Run("StorageNotListed", func() {
+		ts.SetupTest()
+
+		_, err := ts.s.DeleteVolume(ts.T().Context(), &proto.DeleteVolumeRequest{VolumeId: "cluster-1//disabled/vm-9999-pvc-1"})
+		ts.Require().Equal(codes.FailedPrecondition, status.Code(err), "%v", err)
+	})
 }
