@@ -365,3 +365,65 @@ func (ts *configuredTestSuite) TestControllerPublishVolumeResizeSharedVolume() {
 	ts.Require().NoError(err)
 	ts.Require().Equal("2048M", ts.currentConfig().SCSI[2].Size)
 }
+
+// The disk of a VM has to go also when Proxmox cannot say anything about its storage.
+func (ts *configuredTestSuite) TestControllerUnpublishVolumeDoesNotNeedTheStorage() {
+	ts.fake.FailRequests("GET /nodes/{node}/storage/{storage}/status")
+
+	_, err := ts.s.ControllerUnpublishVolume(ts.T().Context(), &proto.ControllerUnpublishVolumeRequest{
+		NodeId:   pendingTestNodeID,
+		VolumeId: "cluster-1/pve-1/local-lvm/vm-9999-pvc-123",
+	})
+	ts.Require().NoError(err)
+	ts.Require().NotContains(ts.currentConfig().SCSI, 1)
+}
+
+// diskFile returns the SCSI disk of any guest, or "" if the slot is empty.
+func (ts *configuredTestSuite) diskFile(node string, vmid, lun int) string {
+	cfg, err := ts.fake.Client(ts.T()).Nodes(node).Qemu().Config(ts.T().Context(), vmid, nil)
+	ts.Require().NoError(err)
+
+	return cfg.SCSI[lun].File
+}
+
+// An old ID of a shared volume names the node that created it, which can be gone.
+func (ts *configuredTestSuite) TestControllerUnpublishVolumeZoneRemoved() {
+	_, err := ts.s.ControllerUnpublishVolume(ts.T().Context(), &proto.ControllerUnpublishVolumeRequest{
+		NodeId:   "cluster-1-node-2",
+		VolumeId: "cluster-1/pve-removed/rbd/9999/vm-9999-volume-rbd.raw",
+	})
+	ts.Require().NoError(err)
+	ts.Require().Empty(ts.diskFile("pve-2", 101, 2))
+}
+
+func (ts *configuredTestSuite) TestControllerUnpublishVolumeNodeRemoved() {
+	const file = "ceph:vm-9999-pvc-ceph-source"
+
+	tests := []struct {
+		msg          string
+		vmid         int
+		vmName       string
+		expectedCode codes.Code
+		expectedFile string
+	}{
+		{"VMOfTheNode", 200, "cluster-1-node-9", codes.OK, ""},
+		{"VMOfTheNodeWithDomain", 200, "cluster-1-node-9.example.com", codes.OK, ""},
+		{"VMOfUnknownNode", 200, "cluster-1-node-90", codes.FailedPrecondition, file},
+		// The volume is on its next node already.
+		{"VMOfAnotherNode", 101, "cluster-1-node-2", codes.OK, file},
+	}
+
+	for _, testCase := range tests {
+		ts.Run(testCase.msg, func() {
+			ts.SetupTest()
+			ts.fake.Node("pve-2").AddVM(testCase.vmid, &qemu.Config{Name: testCase.vmName, SCSI: map[int]qemu.Drive{1: {File: file}}})
+
+			_, err := ts.s.ControllerUnpublishVolume(ts.T().Context(), &proto.ControllerUnpublishVolumeRequest{
+				NodeId:   "cluster-1-node-9",
+				VolumeId: "cluster-1//ceph/vm-9999-pvc-ceph-source",
+			})
+			ts.Require().Equal(testCase.expectedCode, status.Code(err), "%v", err)
+			ts.Require().Equal(testCase.expectedFile, ts.diskFile("pve-2", testCase.vmid, 1))
+		})
+	}
+}

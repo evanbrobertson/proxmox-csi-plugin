@@ -763,32 +763,30 @@ func (d *ControllerService) ControllerUnpublishVolume(ctx context.Context, reque
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
-	_, err = d.checkVolume(ctx, vol)
-	if err != nil {
-		if status.Code(err) == codes.NotFound {
-			klog.V(3).InfoS("ControllerUnpublishVolume: zone or volume not found", "volumeID", vol.VolumeID())
-
-			return &csi.ControllerUnpublishVolumeResponse{}, nil
-		}
-
-		klog.ErrorS(err, "ControllerUnpublishVolume: failed to check volume", "cluster", vol.Cluster(), "volumeID", vol.VolumeID())
-
-		return nil, err
-	}
-
+	// The config of the VM says whether the volume is attached. The storage is not asked: it can
+	// be unavailable, disabled or gone while the VM still has the disk.
 	id, err := n.GetVMID()
 	if err != nil || id == 0 {
 		klog.V(5).InfoS("ControllerUnpublishVolume: VM ID not found in NodeID, will lookup by node name", "nodeID", n.String())
 
 		id, _, err = d.getVMIDbyNode(ctx, n.GetNodeName())
 		if err != nil {
-			if k8serrors.IsNotFound(err) {
-				klog.V(3).InfoS("ControllerUnpublishVolume: VM not found for node, assuming volume is already unpublished", "nodeID", n.String())
+			if !k8serrors.IsNotFound(err) {
+				return nil, err
+			}
+
+			id, err = d.findVMOfRemovedNode(ctx, cl, vol, n.GetNodeName())
+			if err != nil {
+				klog.ErrorS(err, "ControllerUnpublishVolume: failed to find the vm of a removed node", "cluster", vol.Cluster(), "volumeID", vol.VolumeID(), "nodeID", n.String())
+
+				return nil, err
+			}
+
+			if id == 0 {
+				klog.V(3).InfoS("ControllerUnpublishVolume: node is removed and none of its vms has the volume", "volumeID", vol.VolumeID(), "nodeID", n.String())
 
 				return &csi.ControllerUnpublishVolumeResponse{}, nil
 			}
-
-			return nil, err
 		}
 	}
 
@@ -1324,6 +1322,52 @@ func (d *ControllerService) getVMIDbyNode(ctx context.Context, nodeName string) 
 	}
 
 	return id, "", nil
+}
+
+// findVMOfRemovedNode returns the VM that still has vol for a Kubernetes node whose object is
+// gone. It returns 0 when no VM has the volume or when only the VMs of other nodes do.
+func (d *ControllerService) findVMOfRemovedNode(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume, nodeName string) (int, error) {
+	vms, err := vmsWithVolume(ctx, cl, vol, 0)
+	if err != nil {
+		return 0, status.Error(codes.Unavailable, err.Error())
+	}
+
+	if len(vms) == 0 {
+		return 0, nil
+	}
+
+	for _, vm := range vms {
+		if vm.name == nodeName || strings.HasPrefix(vm.name, nodeName+".") {
+			return vm.id, nil
+		}
+	}
+
+	// The volume can be on its next node already. It must not be taken from there.
+	nodes, err := d.kclient.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return 0, status.Error(codes.Internal, err.Error())
+	}
+
+	for _, vm := range vms {
+		if !slices.ContainsFunc(nodes.Items, func(node corev1.Node) bool { return isVMOfNode(vm, vol.Region(), &node) }) {
+			return 0, status.Errorf(codes.FailedPrecondition,
+				"node %s is removed and volume %s is still attached to VM %d, which belongs to no known node: detach it from the VM", nodeName, vol.VolumeID(), vm.id)
+		}
+	}
+
+	return 0, nil
+}
+
+func isVMOfNode(vm attachedVM, region string, node *corev1.Node) bool {
+	if nodeRegion, _ := GetNodeTopology(node.Labels); nodeRegion != "" && nodeRegion != region {
+		return false
+	}
+
+	if id, err := ProxmoxVMIDbyNode(node); err == nil {
+		return id == vm.id
+	}
+
+	return strings.HasPrefix(vm.name, node.Name)
 }
 
 // getCurrentVolumeAttributesClassParameters returns the parameters of the current VolumeAttributesClass of the volume.
