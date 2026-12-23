@@ -1432,10 +1432,14 @@ func (d *ControllerService) findVolume(ctx context.Context, vol *volume.Volume) 
 		return findVolumeOnAnyNode(ctx, cl, vol, st)
 	}
 
-	size, err = getVolumeSize(ctx, cl, vol)
+	size, err = lookupVolume(ctx, cl, vol)
 	if err != nil {
 		if err.Error() == ErrorNotFound {
 			return 0, "", status.Errorf(codes.NotFound, "volume %s not found", vol.VolumeID())
+		}
+
+		if errors.Is(err, errStorageInactive) {
+			return 0, "", status.Error(codes.Unavailable, err.Error())
 		}
 
 		return 0, "", status.Error(codes.Internal, err.Error())
@@ -1462,15 +1466,25 @@ func findVolumeOnAnyNode(ctx context.Context, cl *proxmoxrest.Client, vol *volum
 		return 0, "", status.Error(codes.Internal, err.Error())
 	}
 
+	unseen := st.unseen
+	answered := false
+
 	for _, n := range st.available {
 		probeVol.SetNode(n)
 
-		size, err := getVolumeSize(ctx, cl, probeVol)
-		if err != nil {
-			if err.Error() == ErrorNotFound {
-				continue
-			}
+		size, err := lookupVolume(ctx, cl, probeVol)
 
+		switch {
+		case err == nil:
+		case err.Error() == ErrorNotFound:
+			answered = true
+
+			continue
+		case errors.Is(err, errStorageInactive):
+			unseen = append(unseen, n)
+
+			continue
+		default:
 			return 0, "", status.Error(codes.Internal, err.Error())
 		}
 
@@ -1479,9 +1493,10 @@ func findVolumeOnAnyNode(ctx context.Context, cl *proxmoxrest.Client, vol *volum
 		return size, n, nil
 	}
 
-	// The same for one node: a replicated volume is only on some of them.
-	if len(st.unseen) > 0 {
-		return 0, "", status.Errorf(codes.Unavailable, "storage %s is not available on %s, cannot tell whether volume %s exists", vol.Storage(), strings.Join(st.unseen, ", "), vol.VolumeID())
+	// The same for one node: a replicated volume is only on some of them. For a shared storage
+	// the answer of one node is enough.
+	if len(unseen) > 0 && (!st.shared || !answered) {
+		return 0, "", status.Errorf(codes.Unavailable, "storage %s is not available on %s, cannot tell whether volume %s exists", vol.Storage(), strings.Join(unseen, ", "), vol.VolumeID())
 	}
 
 	return 0, "", status.Errorf(codes.NotFound, "volume %s not found in any node for storage %s", vol.VolumeID(), vol.Storage())

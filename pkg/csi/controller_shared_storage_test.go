@@ -22,6 +22,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/sergelogvinov/go-proxmox-rest/nodes/storage"
+	testcluster "github.com/sergelogvinov/proxmox-csi-plugin/test/cluster"
 
 	corev1 "k8s.io/api/core/v1"
 )
@@ -171,6 +172,17 @@ func (ts *configuredTestSuite) TestDeleteVolumeOnAnyNode() {
 		_, err := ts.s.DeleteVolume(ts.T().Context(), &proto.DeleteVolumeRequest{VolumeId: "cluster-1/pve-removed/ceph/vm-9999-pvc-ceph-source"})
 		ts.Require().NoError(err)
 		ts.Require().False(ts.storageHasVolume("pve-1", "ceph", "ceph:vm-9999-pvc-ceph-source"))
+	})
+
+	// A node that cannot reach a storage lists it without volumes.
+	ts.Run("StorageNotActive", func() {
+		for _, volumeID := range []string{"cluster-1//ceph/vm-9999-pvc-ceph-source", "cluster-1/pve-1/local-lvm/vm-9999-pvc-exist"} {
+			ts.SetupTest()
+			testcluster.SetupPendingConfig(ts.T(), ts.fake, ts.s.ProxmoxPool(), "cluster-1").DeactivateStorages()
+
+			_, err := ts.s.DeleteVolume(ts.T().Context(), &proto.DeleteVolumeRequest{VolumeId: volumeID})
+			ts.Require().Equal(codes.Unavailable, status.Code(err), "%v", err)
+		}
 	})
 
 	ts.Run("StorageNotListed", func() {

@@ -87,6 +87,10 @@ type attachedDisk struct {
 // configChanged is the end of the error of a write that names an outdated digest.
 const configChanged = "(file change by other user?)"
 
+// errStorageInactive indicates that a node cannot reach a storage now. Proxmox answers a request
+// for its volumes with an empty list then.
+var errStorageInactive = errors.New("storage is not active")
+
 // errStorageNotFound indicates that a storage is missing from the storage list,
 // either absent or not visible to the credentials.
 var errStorageNotFound = errors.New("not found or not visible")
@@ -337,11 +341,7 @@ func getStorageContent(ctx context.Context, cl *proxmoxrest.Client, vol *volume.
 		return nil, errors.New("node is required")
 	}
 
-	if _, err := cl.Nodes(vol.Node()).Storage().Status(ctx, vol.Storage()); err != nil {
-		if proxmoxrest.IsNotFound(err) {
-			return nil, errors.New(ErrorNotFound)
-		}
-
+	if err := checkStorageActive(ctx, cl, vol); err != nil {
 		return nil, err
 	}
 
@@ -359,6 +359,23 @@ func getStorageContent(ctx context.Context, cl *proxmoxrest.Client, vol *volume.
 	return nil, nil
 }
 
+func checkStorageActive(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume) error {
+	st, err := cl.Nodes(vol.Node()).Storage().Status(ctx, vol.Storage())
+	if err != nil {
+		if proxmoxrest.IsNotFound(err) {
+			return errors.New(ErrorNotFound)
+		}
+
+		return err
+	}
+
+	if !st.Active {
+		return fmt.Errorf("%w: storage %s, node %s", errStorageInactive, vol.Storage(), vol.Node())
+	}
+
+	return nil
+}
+
 func getVolumeSize(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume) (int64, error) {
 	st, err := getStorageContent(ctx, cl, vol)
 	if err != nil {
@@ -370,6 +387,20 @@ func getVolumeSize(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volu
 	}
 
 	return st.Size, nil
+}
+
+// lookupVolume is getVolumeSize for a caller that takes ErrorNotFound for "the volume is gone".
+// The list is empty too when the node lost the storage after the first check, so it is checked
+// again.
+func lookupVolume(ctx context.Context, cl *proxmoxrest.Client, vol *volume.Volume) (int64, error) {
+	size, err := getVolumeSize(ctx, cl, vol)
+	if err != nil && err.Error() == ErrorNotFound {
+		if err := checkStorageActive(ctx, cl, vol); err != nil {
+			return 0, err
+		}
+	}
+
+	return size, err
 }
 
 // revertPendingVolume discards the pending entries of the volume's failed hotplugs,

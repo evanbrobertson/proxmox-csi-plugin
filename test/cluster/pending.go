@@ -37,6 +37,8 @@ import (
 	"github.com/sergelogvinov/go-proxmox-rest/fakeapi"
 )
 
+var storagePath = regexp.MustCompile(`^/nodes/[^/]+/storage/[^/]+/(status|content)$`)
+
 var guestPath = regexp.MustCompile(`^/nodes/[^/]+/qemu/(\d+)/(config|unlink|pending|resize)$`)
 
 // PendingConfig fronts a fake Proxmox cluster with the pending-config
@@ -56,6 +58,8 @@ type PendingConfig struct {
 	nameless map[int]bool
 	// leftovers holds the node of guests whose node is not in the cluster any more.
 	leftovers map[int]string
+	// inactive makes every node lose its storages.
+	inactive bool
 
 	proxy  *httputil.ReverseProxy
 	client *proxmoxrest.Client
@@ -199,6 +203,15 @@ func (p *PendingConfig) AddLeftoverGuest(node string, vmid int) {
 	p.leftovers[vmid] = node
 }
 
+// DeactivateStorages makes every node lose its storages: Proxmox still answers, says that the
+// storage is not active and lists no volumes.
+func (p *PendingConfig) DeactivateStorages() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.inactive = true
+}
+
 // Hotplugs returns how many disk hotplugs (POST .../config with a disk key)
 // guest vmid has received, failed or not.
 func (p *PendingConfig) Hotplugs(vmid int) int {
@@ -212,6 +225,17 @@ func (p *PendingConfig) Hotplugs(vmid int) int {
 func (p *PendingConfig) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/cluster/resources" {
 		p.resources(w, r)
+
+		return
+	}
+
+	if match := storagePath.FindStringSubmatch(r.URL.Path); match != nil && r.Method == http.MethodGet && p.isInactive() {
+		var data any = []any{}
+		if match[1] == "status" {
+			data = map[string]any{"active": 0, "enabled": 1, "total": 0, "avail": 0, "used": 0}
+		}
+
+		writeJSON(w, http.StatusOK, map[string]any{"data": data})
 
 		return
 	}
@@ -248,6 +272,13 @@ func (p *PendingConfig) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		p.proxy.ServeHTTP(w, r)
 	}
+}
+
+func (p *PendingConfig) isInactive() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	return p.inactive
 }
 
 func (p *PendingConfig) vm(vmid int) *pendingVM {
